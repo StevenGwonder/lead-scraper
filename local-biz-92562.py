@@ -782,10 +782,14 @@ def assess_eligibility(url, name="", trade="", phones=None, own_domains=None, lo
 
 def _assess_record(biz):
     """assess_eligibility() for a cached record."""
-    return assess_eligibility(
+    state, reason = assess_eligibility(
         biz.get("url", "") or (biz.get("own_domains") or [""])[0],
         biz.get("name", ""), biz.get("trade", ""),
         biz.get("phones", []), biz.get("own_domains", []), biz.get("site_quality"))
+    if state == "eligible" and biz.get("directory_record"):
+        # flagged on load for an out-of-area name or URL; the phone alone passes
+        return "research", "name or web address is outside the service area"
+    return state, reason
 
 
 def apply_eligibility_sweep(cache):
@@ -4526,6 +4530,7 @@ def _test_qc_fixes():
     _test_c4_entity_resolution()
     _test_c5_scoring_floor()
     _test_c9_platforms()
+    _test_c6_unfreeze()
 
 
 def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", truncated=False, **subpages):
@@ -4754,6 +4759,36 @@ def _test_c9_platforms():
         "C9 fail: a platform changed the score"
 
 
+def _test_c6_unfreeze():
+    old = "2026-09-01T00:00:00+00:00"
+
+    def rec(name, url, phone="(951) 225-1131", **kw):
+        return {"name": name, "url": url, "own_domains": [url.split("/")[0]], "phones": [phone],
+                "trade": "Auto Repair", "has_own_site": True, "first_seen": old, "last_seen": old,
+                "directory_record": True, "hiring_checked": True, "hiring_checked_at": old,
+                "lead_score": {"score": 0, "tier": "Cold"},
+                "site_quality": {"status": "unknown", "confidence": "low", "website_score": 4,
+                                 "automation_gaps": ["no booking system"]}, **kw}
+    with _scratch_files():
+        save_cache({"businesses": {
+            "bear": rec("Bearautocare", "bearautocare.com/murrieta"),
+            "khan": rec("Khan Attorneys", "khanattorneys.com/contact-us", "(951) 225-1132"),
+            "nn": rec("Nn CPAs", "nncpas.com", "(951) 225-1133"),
+            "list": rec("Lawyers in Murrieta", "lawyerland.com/lawyers/local/murrieta/ca", "(951) 225-1134"),
+            "far": rec("Pasadena Smog Shop", "smogshop.com", "(951) 225-1135",
+                       review_signals=[{"title": "kept", "url": ""}])}})
+        biz = load_cache()["businesses"]
+    for k in ("bear", "khan", "nn"):
+        b = biz[k]                       # also proves an unfrozen firm is not pruned on the same load
+        assert not b.get("directory_record") and b["eligibility_state"] == "eligible" \
+            and b["site_quality"]["status"] == "up" and b["lead_score"]["score"] > 0 \
+            and not b.get("hiring_checked"), f"C6 fail: {k} still frozen: {b}"
+    assert biz["list"]["directory_record"] and biz["list"]["eligibility_state"] == "rejected"
+    assert biz["far"]["directory_record"] and biz["far"]["eligibility_state"] == "research" \
+        and biz["far"]["lead_score"]["score"] == 0 and biz["far"]["review_signals"], \
+        "C6 fail: out-of-area record changed state or lost evidence"
+
+
 def _test_c1_retention_and_cache_safety():
     import unittest.mock as mock
     now = datetime.now(timezone.utc)
@@ -4888,8 +4923,27 @@ def _retain(biz, now):
     ls = biz.get("lead_score")
     if isinstance(ls, dict) and ls.get("tier") in ("Hot", "Warm"):
         return True
+    # a firm just freed from a wrong directory flag gets time to be re-checked
+    if within(biz.get("directory_cleared_at"), RETENTION_WARM_DAYS):
+        return True
     return within(biz.get("last_warm_at"), RETENTION_WARM_DAYS) \
         or within(biz.get("last_seen"), RETENTION_COLD_DAYS)
+
+
+def _unfreeze(biz, now):
+    """Undo what the old one-way directory flag did to a record (C6).
+
+    It overwrote the site status and deleted the signals. A website_score of 0
+    or more only ever comes from a completed read, so the status is restored; the
+    signals are gone, so their checks are marked as never done and re-collected."""
+    biz["directory_cleared_at"] = now.isoformat()
+    sq = biz.get("site_quality") or {}
+    if (sq.get("website_score") if sq.get("website_score") is not None else -1) >= 0:
+        sq["status"], sq["confidence"] = "up", "high"
+    for kind in ("hiring", "review"):
+        if not biz.get(f"{kind}_signals"):
+            biz.pop(f"{kind}_checked", None)
+            biz.pop(f"{kind}_checked_at", None)
 
 
 def _stamp_warm(cache, now):
@@ -4944,20 +4998,22 @@ def load_cache():
     # SGW-864: sweep — any cached record that is now identifiable as a
     # directory/SEO listing gets demoted to Cold + zeroed signals so it
     # stops polluting the top of the report until re-crawled properly.
+    # C6: decided afresh on every load. The flag used to be one-way: it wiped the
+    # evidence and froze 29 firms (Bear Auto Care, Khan Attorneys, NN CPAs) whose
+    # page title had been generic once. Nothing is destroyed any more, and the
+    # flag comes off as soon as the record stops matching.
     for biz in cache["businesses"].values():
+        if biz.get("_retired"):
+            continue
         url = biz.get("url", "") or (biz.get("own_domains") or [""])[0]
         if (_is_directory_record(url, biz.get("name", ""))
                 or _mentions_out_of_area(biz.get("name", "") + " " + url)):
             biz["directory_record"] = True
-            for k in ("hiring_signals", "review_signals", "hiring_role_match", "review_negative"):
-                biz.pop(k, None)
-            sq = biz.get("site_quality")
-            if sq:
-                sq["status"] = "unknown"
-                sq["confidence"] = "low"
             biz["lead_score"] = {"score": 0, "tier": "Cold",
                                  "breakdown": {}, "reasons": ["directory/SEO listing — not a real business"]}
             continue
+        if biz.pop("directory_record", None):
+            _unfreeze(biz, now)
         # SGW-864 round 2: generic SEO names on real own-sites get the
         # domain brand instead of junk ("Contact Us" → "Khan Attorneys").
         if _is_generic_name(biz.get("name", "")) and biz.get("own_domains"):
@@ -6214,7 +6270,7 @@ def signal_sweep_candidates(cache):
         # enterprises) are never owner-facing — re-checking their hiring/review
         # signals wastes sweep budget. research records stay eligible (the
         # website-check loop can promote them once contact is found).
-        if biz.get("eligibility_state") == "rejected":
+        if biz.get("eligibility_state") == "rejected" or biz.get("directory_record"):
             continue
         never_h = not biz.get("hiring_checked")
         never_r = not biz.get("review_checked")
