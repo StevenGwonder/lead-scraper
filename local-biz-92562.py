@@ -285,6 +285,167 @@ def _is_generic_locator_title(name):
         bool(re.search(r"\b(directory|locator|finder|listings?|near me)\b", nm))
 
 
+# ── SERVICE AREA (QC 2026-12-21, C10) ──────────────────────────────────
+# All of Riverside County plus northern San Diego County. San Diego city, the
+# South Bay and East County are out. Edit the territory here and nowhere else.
+SERVICE_AREA = {
+    "riverside_sw": ("murrieta", "murrieta hot springs", "temecula", "wildomar", "menifee",
+                     "lake elsinore", "canyon lake", "sun city", "winchester", "french valley",
+                     "homeland", "romoland", "nuevo", "quail valley", "lakeland village"),
+    "riverside_w": ("riverside", "corona", "norco", "eastvale", "jurupa valley", "moreno valley",
+                    "perris", "mead valley", "temescal valley", "home gardens"),
+    "riverside_e": ("hemet", "san jacinto", "beaumont", "banning", "calimesa", "cherry valley",
+                    "cabazon", "idyllwild", "anza", "aguanga", "palm springs", "desert hot springs",
+                    "cathedral city", "rancho mirage", "palm desert", "indian wells", "la quinta",
+                    "indio", "coachella", "thousand palms", "thermal", "mecca", "blythe"),
+    "sd_coast": ("oceanside", "carlsbad", "vista", "san marcos", "encinitas", "del mar",
+                 "solana beach", "rancho santa fe", "camp pendleton", "leucadia",
+                 "cardiff by the sea"),
+    "sd_inland": ("escondido", "poway", "rancho bernardo", "fallbrook", "bonsall",
+                  "valley center", "ramona", "rainbow", "pala", "pauma valley", "julian",
+                  "borrego springs", "warner springs"),
+}
+LOCAL_CITIES = tuple(c for region in SERVICE_AREA.values() for c in region)
+LOCAL_REGIONS = ("riverside county", "southwest riverside", "north san diego county",
+                 "northern san diego county", "north county san diego", "san diego north county",
+                 "coachella valley", "temecula valley")
+# In-area names that are also other places, surnames or plain words. In running
+# text they only count next to California context ("Vista, CA"); a structured
+# address needs no such help.
+AMBIGUOUS_LOCAL = {
+    "sun city", "winchester", "homeland", "nuevo", "canyon lake", "riverside", "corona",
+    "home gardens", "san jacinto", "beaumont", "banning", "cherry valley",
+    "anza", "palm springs", "la quinta", "thermal", "mecca", "blythe", "oceanside",
+    "carlsbad", "vista", "san marcos", "del mar", "valley center", "ramona", "rainbow",
+    "pala", "julian",
+}
+# Bare "san diego" is deliberately absent: the north of that county is ours, so
+# the words alone say nothing. A San Diego street address is still out of area.
+OUT_OF_AREA_CITIES = (
+    "new york", "brooklyn", "queens", "bronx", "staten island", "long island",
+    "san antonio", "austin", "houston", "dallas", "fort worth", "el paso",
+    "fayetteville", "chicago", "seattle", "portland", "denver", "phoenix",
+    "las vegas", "miami", "orlando", "tampa", "atlanta", "boston", "philadelphia",
+    "jensen beach", "tulsa", "oklahoma city",
+    "san francisco", "oakland", "san jose", "sacramento", "fresno", "bakersfield", "campbell",
+    # south bay, east county and San Diego city neighbourhoods
+    "chula vista", "el cajon", "la mesa", "national city", "imperial beach", "santee",
+    "lakeside", "spring valley", "lemon grove", "coronado", "jamul", "la jolla", "san ysidro",
+    # Los Angeles, Orange, San Bernardino, Ventura and Santa Barbara counties
+    "los angeles", "long beach", "santa clarita", "pasadena", "glendale", "torrance",
+    "alhambra", "burbank", "pomona", "whittier", "downey", "inglewood", "santa monica",
+    "beverly hills", "west covina", "palmdale", "lancaster",
+    "anaheim", "santa ana", "irvine", "newport beach", "corona del mar", "costa mesa",
+    "huntington beach", "garden grove", "fullerton", "orange", "tustin", "mission viejo",
+    "laguna niguel", "laguna hills", "laguna beach", "san clemente", "dana point",
+    "lake forest", "aliso viejo", "san juan capistrano", "yorba linda",
+    "san bernardino", "ontario", "rancho cucamonga", "fontana", "rialto", "redlands",
+    "yucaipa", "upland", "chino", "chino hills", "victorville", "hesperia", "apple valley",
+    "ventura", "oxnard", "thousand oaks", "simi valley", "santa barbara",
+)
+# Out-of-area names that are also surnames or brand words ("Austin Law",
+# "Phoenix Restoration"): they need "in Austin" or "Austin, TX". "campbell" stays
+# strict on purpose: a Campbell, CA bookkeeper did surface in Murrieta queries.
+AMBIGUOUS_OUT = {
+    "queens", "austin", "houston", "dallas", "chicago", "portland", "denver", "phoenix",
+    "orlando", "boston", "lakeside", "spring valley", "coronado", "lancaster",
+    "alhambra", "glendale", "orange", "ontario", "ventura", "lake forest", "apple valley",
+}
+# Longer names that merely contain one of ours.
+GEO_DECOYS = ("la vista", "buena vista", "sierra vista", "monte vista", "alta vista",
+              "isla vista", "vista del", "corona ave", "corona avenue",
+              "riverside ave", "riverside avenue", "riverside dr", "riverside drive")
+US_STATES = {
+    "AL": "alabama", "AK": "alaska", "AZ": "arizona", "AR": "arkansas", "CO": "colorado",
+    "CT": "connecticut", "DE": "delaware", "FL": "florida", "GA": "georgia", "HI": "hawaii",
+    "ID": "idaho", "IL": "illinois", "IN": "indiana", "IA": "iowa", "KS": "kansas",
+    "KY": "kentucky", "LA": "louisiana", "ME": "maine", "MD": "maryland",
+    "MA": "massachusetts", "MI": "michigan", "MN": "minnesota", "MS": "mississippi",
+    "MO": "missouri", "MT": "montana", "NE": "nebraska", "NV": "nevada",
+    "NH": "new hampshire", "NJ": "new jersey", "NM": "new mexico", "NY": "new york",
+    "NC": "north carolina", "ND": "north dakota", "OH": "ohio", "OK": "oklahoma",
+    "OR": "oregon", "PA": "pennsylvania", "RI": "rhode island", "SC": "south carolina",
+    "SD": "south dakota", "TN": "tennessee", "TX": "texas", "UT": "utah", "VT": "vermont",
+    "VA": "virginia", "WA": "washington", "WV": "west virginia", "WI": "wisconsin",
+    "WY": "wyoming", "DC": "district of columbia",
+}  # California is ours, so it is not in this table
+# Rancho Bernardo has San Diego postal addresses; these two ZIPs are in area.
+LOCAL_ZIPS = ("92127", "92128")
+
+
+def _alternation(words):
+    return "|".join(re.escape(w).replace(r"\ ", r"[\s-]+") for w in sorted(words, key=len, reverse=True))
+
+
+_LOCAL_CITY_ALT = _alternation(LOCAL_CITIES)
+_GEO_RE = re.compile(r"\b(?:(?P<decoy>" + _alternation(GEO_DECOYS) + r")|(?P<region>"
+                     + _alternation(LOCAL_REGIONS) + r")|(?P<out>" + _alternation(OUT_OF_AREA_CITIES)
+                     + r")|(?P<local>" + _LOCAL_CITY_ALT + r"))\b", re.I)
+_CA_AFTER_RE = re.compile(r"[\s,]*(?:ca|calif|california|9[0-6]\d{3})\b", re.I)
+_CA_CONTEXT_RE = re.compile(r"\bCA\b|\bcalifornia\b|\bsan diego\b|\binland empire\b", re.I)
+# Two-letter codes are matched in capitals after a comma: "Corona, or Norco"
+# is not Oregon.
+_OTHER_STATE_AFTER_RE = re.compile(
+    r"\s*,\s*(?:(?:" + "|".join(US_STATES) + r")\b|(?i:" + _alternation(US_STATES.values()) + r")\b)"
+    r"|\s+(?:" + "|".join(US_STATES) + r")\s+\d{5}\b")
+
+
+def _geo_mentions(text):
+    """(names a service-area place, names a place outside it) for free text."""
+    text = text or ""
+    local = foreign = False
+    maybe = False
+    for m in _GEO_RE.finditer(text):
+        kind = m.lastgroup
+        name = " ".join(re.split(r"[\s-]+", m.group(0).lower()))
+        after = text[m.end():m.end() + 24]
+        if kind == "region":
+            local = True
+        elif kind == "local":
+            if _OTHER_STATE_AFTER_RE.match(after):
+                foreign = True              # "Menifee, AR", "Vista, NY"
+            elif name not in AMBIGUOUS_LOCAL or _CA_AFTER_RE.match(after):
+                local = True
+            else:
+                maybe = True
+        elif kind == "out":
+            if (name not in AMBIGUOUS_OUT or _CA_AFTER_RE.match(after)
+                    or _OTHER_STATE_AFTER_RE.match(after)
+                    or re.search(r"\b(?:in|near|serving|city of)\s+$", text[:m.start()], re.I)):
+                foreign = True
+    if maybe and _CA_CONTEXT_RE.search(text):
+        local = True
+    return local, foreign
+
+
+def _mentions_out_of_area(combined):
+    """True when a source is about a far-away place and names none of ours."""
+    local, foreign = _geo_mentions(combined)
+    return foreign and not local
+
+
+def _address_verdict(loc):
+    """'local' / 'out_of_area' / '' for a structured {address, city, state}.
+
+    A published address is an observation, so any other California city is out
+    of area. No city, or no readable one, is '' — unknown, never a negative."""
+    loc = loc or {}
+    city = " ".join(re.split(r"[\s-]+", str(loc.get("city") or "").strip().lower()))
+    state = str(loc.get("state") or "").strip().lower().rstrip(".")
+    address = str(loc.get("address") or "")
+    if state and state not in ("ca", "calif", "california", "us-ca"):
+        other = state.upper() in US_STATES or state in US_STATES.values()
+        return "out_of_area" if other else ""
+    if city in LOCAL_CITIES or any(re.search(rf"\b{z}\b", address) for z in LOCAL_ZIPS):
+        return "local"
+    if not city:
+        local, foreign = _geo_mentions(address)
+        return "local" if local else "out_of_area" if foreign else ""
+    if city in OUT_OF_AREA_CITIES or city == "san diego" or state:
+        return "out_of_area"
+    return ""
+
+
 # SGW-864: cleaned names that are SEO titles, not business brands.
 # These are rejected in the crawl loop and downgraded in the cache sweep.
 GENERIC_BUSINESS_NAME_PATTERNS = [
@@ -295,20 +456,18 @@ GENERIC_BUSINESS_NAME_PATTERNS = [
     r'law|attorney|lawyer|consulting|recruiting|property management|home|care)$',
     # "X in City" / "X Near ..." / "X Services" with no brand token
     r'^(home repairs?|handyman services?|plumbing services?|ac repair|repair|services?)\s+(near|nearby|around|in)\b',
-    r'^[a-z]+ in (murrieta|temecula|wildomar|menifee|lake elsinore)',
+    rf'^[a-z]+ in ({_LOCAL_CITY_ALT})\b',
     # NWP-LEAD-19: a bare "City, CA" page title is a location fragment, NOT a
     # business name. Real examples in the new verticals: "Murrieta, CA" and
     # "Temecula, CA" entered as eligible garage-door companies. The existing
     # rules only caught "<word> in <city>" and "<word> near <city>".
-    r'^(murrieta|temecula|wildomar|menifee|lake elsinore|hemet|perris|'
-    r'fallbrook|escondido|corona|riverside|sun city|winchester|french valley)'
-    r'(\s*,)?\s*(ca|california|9256\d|9259\d)?\s*$',
+    rf'^({_LOCAL_CITY_ALT}|{_alternation(LOCAL_REGIONS)})(\s*,)?\s*(ca|california|92\d\d\d)?\s*$',
     # "<service> in <City>, CA" and "<service>, <City> CA" title shapes that
     # slipped past the ^[a-z]+ in <city> rule when a state suffix followed.
     r'^(solar|pool|pools|garage doors?|water damage|mold|restoration|concrete|'
     r'fencing|flooring|windows|excavation|roofing|painting)\s*'
     r'(in|near|serving)?\s*[a-z ]*,?\s*(ca|california)\s*$',
-    r'^[a-z]+ (near|nearby|around) (me|murrieta|temecula|wildomar)',
+    rf'^[a-z]+ (near|nearby|around) (me|{_LOCAL_CITY_ALT})\b',
     r'^(best|top) .+ (in|near) ',
     # SGW-864 round 3: bare trade+suffix, service-description names, list pages
     r'^(bookkeeping|accounting|tax|insurance|property management|staffing|recruiting|consulting)\s+(service|services|firm|firms|agency|agencies|company|companies|solutions?|group|pros?|professionals?)$',
@@ -329,29 +488,6 @@ GENERIC_NAME_TOKENS = {
     "systems", "system", "technologies", "technology", "management", "managing",
     "team", "the", "and", "for", "with", "your", "you", "our", "are",
 }
-
-# SGW-864/865: geography gate. Signals that explicitly mention a far-away
-# city (and none of our local cities) are noise, not evidence about a local
-# business. Covers the benchmark's ZipRecruiter/Yelp cross-geography leaks.
-LOCAL_CITIES = ("murrieta", "temecula", "wildomar", "menifee", "lake elsinore",
-                "lake elsinore ca", "riverside county", "southwest riverside")
-OUT_OF_AREA_CITIES = (
-    "new york", "brooklyn", "queens", "bronx", "staten island", "long island",
-    "san antonio", "austin", "houston", "dallas", "fort worth", "el paso",
-    "fayetteville", "chicago", "seattle", "portland", "denver", "phoenix",
-    "las vegas", "miami", "orlando", "tampa", "atlanta", "boston", "philadelphia",
-    "san francisco", "oakland", "san jose", "sacramento", "fresno", "bakersfield",
-    "los angeles", "long beach", "anaheim", "santa ana", "irvine", "san diego",
-    "campbell", "san jose", "santa clarita", "pasadena", "glendale", "torrance",
-)
-
-def _mentions_out_of_area(combined):
-    """True when a signal source is about a far-away city, not our geography.
-    Foreign city mentioned AND no local city mentioned → noise."""
-    combined_l = (combined or "").lower()
-    if any(c in combined_l for c in LOCAL_CITIES):
-        return False
-    return any(c in combined_l for c in OUT_OF_AREA_CITIES)
 
 def _signal_recency(title, snippet=""):
     """SGW-865: classify a hiring/posted signal by how fresh it is.
@@ -482,22 +618,15 @@ def _domain_labels(domain):
     return "", d
 
 
-# SGW-946: target market. Murrieta / Temecula valley plus the surrounding
-# Southern California exchanges a local business would plausibly publish.
-# Toll-free codes (800/833/844/855/866/877/888) are deliberately ABSENT: they
-# are national and carry no geographic information.
-TARGET_MARKET_AREA_CODES = {
-    "951",  # Riverside / Temecula / Murrieta (the core market)
-    "949",  # south Orange County — overlaps the corridor
-    "760",  # north San Diego / Palm Desert
-    "909",  # San Bernardino / Riverside
-    "714",  "657", "658",  # Orange County
-    "626",  # San Gabriel Valley
-    "619",  "858",  # San Diego
-    "310",  "323",  "213",  # LA basin
-    "805",  # Ventura / Santa Barbara
-    "661",  # Antelope Valley
-}
+# SGW-946 / C10: area codes of the service area (see SERVICE_AREA). Toll-free
+# codes are deliberately ABSENT: they carry no geographic information.
+CORE_AREA_CODES = {"951"}                       # Riverside County only
+SHARED_AREA_CODES = {
+    "909",         # mostly San Bernardino County, some west Riverside
+    "760", "442",  # north San Diego County and the desert, but also Imperial/Inyo
+    "858",         # Poway / Rancho Bernardo / Del Mar, but also San Diego city
+}                  # a published address outside the area outranks these
+TARGET_MARKET_AREA_CODES = CORE_AREA_CODES | SHARED_AREA_CODES
 TOLL_FREE_AREA_CODES = {"800", "833", "844", "855", "866", "877", "888"}
 
 
@@ -525,60 +654,55 @@ def _area_code(phone):
     return "" if code[0] in "01" else code
 
 
-def geo_verdict(phones, own_domains=None):
-    """SGW-946: is this prospect in the target market?
+def geo_verdict(phones, own_domains=None, name="", location=None):
+    """SGW-946 / C10: is this prospect in the service area?
 
-    Returns one of:
-      'local'        at least one target-market area code
-      'out_of_area'  a real geographic area code, but none in the market
-      'unknown'      only toll-free numbers, or nothing usable
+    Returns 'local', 'out_of_area' or 'unknown'. Strongest evidence first:
+      1. a published address in the area
+      2. the business's own domain or name names a place in the area
+         (a URL *path* does not count — that is a national chain's branch page)
+      3. a 951 number
+      4. a published address outside the area
+      5. a 909/760/442/858 number (codes shared with places outside the area)
+      6. any other geographic area code -> out_of_area
 
     'out_of_area' is the only state that should ever demote a record, and even
-    then it is routed to research rather than deleted — a business may be local
-    and simply publish a national line. 'unknown' is exactly that: unknown, and
-    must not be treated as absence (AGENTS.md §1b).
+    then it is routed to research, not deleted: a local business can publish an
+    out-of-area number (Google Voice, an owner's old mobile). 'unknown' is
+    exactly that and must not be treated as absence (AGENTS.md §1b).
     """
     codes = {c for c in (_area_code(p) for p in (phones or [])) if c}
-    if codes & TARGET_MARKET_AREA_CODES:
+    address = _address_verdict(location)
+    if (address == "local" or _names_target_market(own_domains)
+            or _geo_mentions(name)[0] or codes & CORE_AREA_CODES):
         return "local"
-
-    # A local business can publish an out-of-area number — a Google Voice line,
-    # an owner who kept their old mobile, a centralised booking number. Area
-    # code is therefore not the only geographic evidence, and demoting on it
-    # alone costs real leads. QC found 3: murrietaproroofing.com ("Murrieta
-    # Roofing Contractors", phone 612 - Minneapolis), temeculapropainters.com,
-    # temeculacpafirm.com. When the prospect's OWN NAME OR DOMAIN names the
-    # market, that is first-party geographic evidence and it outranks the
-    # phone. (A URL *path* like /locations/murrieta-ca/ does NOT count — that is
-    # a national chain's branch page, which is exactly what this gate should
-    # catch.)
-    if own_domains is not None and _names_target_market(own_domains):
+    if address == "out_of_area":
+        return "out_of_area"
+    if codes & SHARED_AREA_CODES:
         return "local"
-
-    geographic = codes - TOLL_FREE_AREA_CODES
-    if geographic:
-        return "out_of_area"      # a real area code, just not ours
-    return "unknown"              # toll-free only / nothing usable
+    return "out_of_area" if codes - TOLL_FREE_AREA_CODES else "unknown"
 
 
-# SGW-946b: market terms that, when they appear in a business's own DOMAIN, are
-# first-party evidence of local presence.
+# SGW-946b: service-area names that, inside a business's own DOMAIN, are
+# first-party evidence of local presence. Domains have no word breaks, so only
+# names that are unmistakable as a substring are listed ("vista" and "corona"
+# are not; "themetalshop" contains "hemet").
 MARKET_NAME_TERMS = (
     "murrieta", "temecula", "menifee", "wildomar", "elsinore", "frenchvalley",
-    "sun city", "winchester", "9256", "9259",
+    "winchester", "9256", "9259", "riversidecounty", "morenovalley", "jurupa", "eastvale",
+    "calimesa", "idyllwild", "aguanga", "palmsprings", "palmdesert", "cathedralcity",
+    "ranchomirage", "indianwells", "coachella", "escondido", "encinitas", "fallbrook",
+    "bonsall", "poway", "solanabeach", "ranchosantafe", "ranchobernardo", "paumavalley",
+    "borregosprings", "northcountysd", "northcountysandiego",
 )
 
 
 def _names_target_market(own_domains):
-    """True when an own DOMAIN (not a URL path) names the target market."""
-    for d in (own_domains or []):
-        h = str(d).lower()
-        if any(t in h for t in MARKET_NAME_TERMS):
-            return True
-    return False
+    """True when an own DOMAIN (not a URL path) names the service area."""
+    return any(t in str(d).lower() for d in (own_domains or []) for t in MARKET_NAME_TERMS)
 
 
-def assess_eligibility(url, name="", trade="", phones=None, own_domains=None):
+def assess_eligibility(url, name="", trade="", phones=None, own_domains=None, location=None):
     """SGW-941: deterministic first-line eligibility gate.
 
     Returns ("eligible"|"research"|"rejected", reason). A prospect is
@@ -641,13 +765,27 @@ def assess_eligibility(url, name="", trade="", phones=None, own_domains=None):
     #    either way (a Murrieta plumber can publish one), so a record with a
     #    toll-free number and no local number is routed to "research", never
     #    rejected — no evidence is not negative evidence (AGENTS.md §1b).
-    geo = geo_verdict(phones, own_domains)
+    #    A name only counts when it was read off the site's home page: the title
+    #    of a deeper page ("Murrieta Fence Installation" on a Texas franchise's
+    #    /murrieta/ page) names the page, not the business.
+    is_home = "/" not in re.sub(r'^https?://', '', url_l).split("?")[0].rstrip("/")
+    geo = geo_verdict(phones, own_domains, name if is_home else "", location)
     if geo == "out_of_area":
+        if _address_verdict(location) == "out_of_area":
+            return "research", "published address is outside the service area"
         return "research", "no target-market area code (out-of-area only)"
     if geo == "unknown":
         return "research", "no local area code — market unverified"
 
     return "eligible", "distinct local operating business"
+
+
+def _assess_record(biz):
+    """assess_eligibility() for a cached record."""
+    return assess_eligibility(
+        biz.get("url", "") or (biz.get("own_domains") or [""])[0],
+        biz.get("name", ""), biz.get("trade", ""),
+        biz.get("phones", []), biz.get("own_domains", []), biz.get("site_quality"))
 
 
 def apply_eligibility_sweep(cache):
@@ -667,10 +805,7 @@ def apply_eligibility_sweep(cache):
         if biz.get("_retired"):
             counts["rejected"] = counts.get("rejected", 0) + 1
             continue
-        url = biz.get("url", "") or (biz.get("own_domains") or [""])[0]
-        state, reason = assess_eligibility(
-            url, biz.get("name", ""), biz.get("trade", ""),
-            biz.get("phones", []), biz.get("own_domains", []))
+        state, reason = _assess_record(biz)
         biz["eligibility_state"] = state
         biz["eligibility_reason"] = reason
         counts[state] = counts.get(state, 0) + 1
@@ -894,6 +1029,32 @@ TRADE_GROUPS = [
      "Excavation": ["excavation contractor Murrieta CA"],
      "_signals": True},
 ]
+# ── C10: the rest of the service area ──────────────────────────────────
+# Two groups per region (field trades, then office trades), one query per trade,
+# with the region's cities dealt out in turn. New groups only: one group runs per
+# cron run, so 16 groups at 3 runs per weekday come round every 5-6 weekdays
+# (8 groups took 2-3), and queries per run do not rise.
+TRADE_GROUP_MAX_QUERIES = 8     # 6 s SearXNG delay each; asserted in --self-check
+DISCOVERY_REGIONS = (
+    ("Riverside", "Corona", "Norco", "Eastvale", "Moreno Valley", "Perris"),
+    ("Hemet", "San Jacinto", "Beaumont", "Banning", "Palm Springs", "Palm Desert", "Indio"),
+    ("Oceanside", "Carlsbad", "Vista", "San Marcos", "Encinitas"),
+    ("Escondido", "Poway", "Ramona", "Fallbrook"),
+)
+REGION_TRADE_QUERIES = (
+    {"Plumbing": "plumber", "HVAC": "HVAC repair", "Electrical": "electrician",
+     "Roofing": "roofing contractor", "Landscaping": "landscaping", "Painting": "painting contractor",
+     "Auto Repair": "auto repair", "Tree Service": "tree service"},
+    {"Accounting": "accounting firm", "Law Office": "law office", "Insurance": "insurance agency",
+     "Property Management": "property management", "Recruiting": "staffing agency",
+     "Consulting": "business consulting", "Carpet Cleaning": "carpet cleaning", "Handyman": "handyman"},
+)
+for _cities in DISCOVERY_REGIONS:
+    _n = 0
+    for _trades in REGION_TRADE_QUERIES:
+        TRADE_GROUPS.append({t: [f"{q} {_cities[(_n + i) % len(_cities)]} CA"]
+                             for i, (t, q) in enumerate(_trades.items())})
+        _n += len(_trades)
 
 # Admin/operations trades get higher automation demand bonus in scoring
 ADMIN_TRADES = {"Accounting", "Law Office", "Insurance", "Property Management",
@@ -1554,7 +1715,7 @@ def clean_name(title):
                 words = set(part.lower().split())
                 score = sum(1 if w in biz_words else 0 for w in words)
                 # Penalize parts that are just cities or SEO keywords
-                if any(c in part.lower() for c in ["murrieta", "temecula", "wildomar"]):
+                if re.search(rf"\b({_LOCAL_CITY_ALT})\b", part, re.I):
                     score -= 1
                 if any(kw in part.lower() for kw in ["24/7", "emergency", "top ", "best ", "expert"]):
                     score -= 1
@@ -1576,13 +1737,11 @@ def clean_name(title):
                     name = last
                     break
     # Strip city names
-    name = re.sub(r'\s*[-–—,]\s*(Murrieta|Temecula|Wildomar|Menifee|Lake Elsinore),?\s*CA?\s*', ' ', name, flags=re.I)
-    name = re.sub(r'\s+in\s+(Murrieta|Temecula|Wildomar|Menifee|Lake Elsinore).*$', '', name, flags=re.I)
-    name = re.sub(r'\s+(Murrieta|Temecula|Wildomar),?\s*CA\s*\d*', '', name, flags=re.I)
+    name = re.sub(rf'\s*[-–—,]\s*({_LOCAL_CITY_ALT}),?\s*CA\b\s*', ' ', name, flags=re.I)
+    name = re.sub(rf'\s+in\s+({_LOCAL_CITY_ALT})\b.*$', '', name, flags=re.I)
+    name = re.sub(rf'\s+({_LOCAL_CITY_ALT}),?\s*CA\b\s*\d*', '', name, flags=re.I)
     # Strip leading numbers
     name = re.sub(r'^\d+\.?\s+', '', name)
-    # Strip trailing "in City, CA"
-    name = re.sub(r'\s+in\s+(Murrieta|Temecula|Wildomar),?\s*CA?\s*$', '', name, flags=re.I)
     # Strip SEO prefixes
     name = re.sub(r'^(Best|Top|Expert|Professional|Affordable|Premier|Trusted|Local|Cheap|Rated)\s+', '', name, flags=re.I)
     name = re.sub(r'^(24/7|24\s+Hour)\s+', '', name, flags=re.I)
@@ -1877,8 +2036,11 @@ def parse_jsonld(html):
     """T16: Extract authoritative contact facts from schema.org JSON-LD blocks
     (`<script type="application/ld+json">`). Far more reliable than regex on
     rendered text. Best-effort and never raises — malformed blocks are skipped.
-    Returns {"phones","emails","socials","address","hours"}."""
-    out = {"phones": [], "emails": [], "socials": [], "address": "", "hours": []}
+    Returns {"phones","emails","socials","address","city","state","hours"}. When a
+    page lists several addresses, one inside the service area is preferred."""
+    out = {"phones": [], "emails": [], "socials": [], "address": "", "city": "", "state": "",
+           "hours": []}
+    places = []
     blocks = re.findall(
         r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
         html, re.I | re.S)
@@ -1922,14 +2084,18 @@ def parse_jsonld(html):
             parts = [p if isinstance(p, str) else
                      str(p.get("value") or p.get("name") or "")
                      if isinstance(p, dict) else "" for p in parts]
-            out["address"] = out["address"] or ", ".join(p for p in parts if p)
+            places.append({"address": ", ".join(p for p in parts if p),
+                           "city": parts[1].strip(), "state": parts[2].strip()})
         elif isinstance(addr, str):
-            out["address"] = out["address"] or addr
+            places.append({"address": addr, "city": "", "state": ""})
         hrs = node.get("openingHours")
         if isinstance(hrs, str):
             out["hours"].append(hrs)
         elif isinstance(hrs, list):
             out["hours"] += [h for h in hrs if isinstance(h, str)]
+    places = [p for p in places if p["address"]]
+    if places:
+        out.update(next((p for p in places if _address_verdict(p) == "local"), places[0]))
     return out
 
 
@@ -2072,7 +2238,7 @@ def _base_result(status, confidence, gaps):
             "has_crm": [], "has_analytics": [], "has_marketing_tools": [],
             "has_booking_system": [], "emails": [],
             "has_outdated_email": False, "has_fax": False, "socials": [],
-            "block_rule": "",
+            "block_rule": "", "address": "", "city": "", "state": "",
             "observed_at": datetime.now(timezone.utc).isoformat()}
 
 
@@ -2397,6 +2563,7 @@ def check_website(domain, trade=""):
             "has_outdated_email": has_outdated_email, "has_fax": has_fax,
             "socials": socials[:6],
             "block_rule": "",
+            "address": jl["address"][:160], "city": jl["city"][:60], "state": jl["state"][:20],
             "observed_at": datetime.now(timezone.utc).isoformat()}
 
 
@@ -2438,6 +2605,7 @@ def search_hiring_signals(biz_name, cache_key, cache):
         for r in results:
             title = (r.get("title", "") or "").lower()
             snippet = (r.get("content", "") or "").lower()
+            raw = f"{r.get('title') or ''} {r.get('content') or ''}"    # state codes need their capitals
             url = (r.get("url", "") or "").lower()
             combined = title + " " + snippet
 
@@ -2448,7 +2616,7 @@ def search_hiring_signals(biz_name, cache_key, cache):
             if not (has_verb and name_present):
                 continue
             # SGW-864/865: skip sources about far-away cities (ZipRecruiter noise)
-            if _mentions_out_of_area(title + " " + snippet):
+            if _mentions_out_of_area(raw):
                 continue
             # SGW-865: stale postings (2024 'Bookkeeper wanted') are not
             # evidence of hiring now. Only recent/undated signals count.
@@ -2522,7 +2690,7 @@ def search_review_signals(biz_name, cache_key, cache):
         if name_words and not any(w in title or w in (r.get("url", "") or "").lower() for w in name_words):
             continue
         # SGW-864/865: skip reviews about far-away cities (Yelp NYC noise)
-        if _mentions_out_of_area(combined):
+        if _mentions_out_of_area(f"{r.get('title') or ''} {r.get('content') or ''}"):
             continue
         # SGW-949 part A: complaint detection now uses phrase + proximity rules
         # instead of bare substring tokens. See _review_complaint_hits().
@@ -3569,8 +3737,7 @@ def _test_qualify_lead():
     # the cron host. Adding verticals must add RUNS, not per-run volume. E was
     # the pre-existing ceiling at 8; G and H first came in at 13 queries each and
     # this assertion is why that got caught.
-    _budget = max(sum(len(v) for k, v in g.items() if not k.startswith("_"))
-                  for g in TRADE_GROUPS[:6])
+    _budget = TRADE_GROUP_MAX_QUERIES
     for _i, _g in enumerate(TRADE_GROUPS):
         _n = sum(len(v) for k, v in _g.items() if not k.startswith("_"))
         assert _n <= _budget, \
@@ -4269,6 +4436,7 @@ def _test_qc_fixes():
     _test_c1_retention_and_cache_safety()
     _test_c2_block_rules()
     _test_c3_visible_text()
+    _test_c10_service_area()
 
 
 def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", truncated=False, **subpages):
@@ -4334,6 +4502,56 @@ def _test_c3_visible_text():
     for real in ("24/7 emergency service", "Burst pipe? We answer 24 hours. 24 hour plumber",
                  "<a>Login</a> 24/7 Emergency Repair"):
         assert "emergency_hours" in load(f"<p>{real}</p>"), f"C3 fail: real emergency line lost: {real}"
+
+
+def _test_c10_service_area():
+    # structured address first
+    def geo(phones, city="", state="CA", name="", host="", address=""):
+        return geo_verdict(phones, [host] if host else [], name,
+                           {"address": address or f"1 Main St, {city}, {state}", "city": city, "state": state})
+    for want, args, kw in (
+            ("local", (["(619) 225-1131"], "Oceanside"), {}),
+            ("local", (["(951) 225-1131"], "Murrieta"), {}),
+            ("local", ([], "Vista"), {}),
+            ("out_of_area", (["(760) 225-1131"], "Chula Vista"), {}),
+            ("out_of_area", (["(619) 225-1131"], "San Diego"), {}),
+            ("out_of_area", (["(858) 225-1131"], "San Diego"), {}),
+            ("local", (["(858) 225-1131"], "San Diego"),
+             {"address": "11770 Bernardo Plaza Ct, San Diego, CA, 92128"}),
+            ("out_of_area", (["(909) 225-1131"], "Ontario"), {}),
+            ("out_of_area", (["(760) 225-1131"], "Vista", "NY"), {})):
+        assert geo(*args, **kw) == want, f"C10 fail: {args} {kw} -> {geo(*args, **kw)}, want {want}"
+    # no address: codes, then unknown
+    for code, want in (("951", "local"), ("909", "local"), ("760", "local"), ("442", "local"),
+                       ("858", "local"), ("619", "out_of_area"), ("949", "out_of_area"),
+                       ("714", "out_of_area"), ("213", "out_of_area"), ("800", "unknown")):
+        assert geo_verdict([f"({code}) 225-1131"], []) == want, f"C10 fail: area code {code}"
+    assert assess_eligibility("https://bayplumbing.com/", "Bay Plumbing", "Plumbing", ["(760) 225-1131"],
+                              ["bayplumbing.com"], {"city": "Chula Vista", "state": "CA",
+                                                    "address": "1 Main St, Chula Vista, CA"})[0] == "research"
+    for url, want in (("https://acmefence.com/", "eligible"), ("https://acmefence.com/locations/murrieta", "research")):
+        assert assess_eligibility(url, "Murrieta Acme Fence", "Fencing", ["(214) 225-1131"],
+                                  ["acmefence.com"])[0] == want, f"C10 fail: name evidence on {url}"
+    # free text
+    for text, out in (("Plumber jobs in San Antonio, TX", True), ("Bay Plumbing, Chula Vista, CA", True),
+                      ("Serving North San Diego County", False), ("Best plumbers in San Diego", False),
+                      ("Austin & Sons Law", False), ("Campbell Bookkeeping Solutions", True), ("Roofing in Campbell, CA", True),
+                      ("Vista, CA plumber, also Chula Vista", False), ("Menifee, AR police", True),
+                      ("City of Alhambra jobs", True), ("Corona, or Norco", False),
+                      ("La Vista, NE and Dallas, TX", True)):
+        assert _mentions_out_of_area(text) is out, f"C10 fail: {text!r} should be out_of_area={out}"
+    # names
+    assert clean_name("Emergency Plumber in Escondido, CA - Bestway Plumbing") == "Bestway Plumbing"
+    assert clean_name("Elite Temecula Carpet Cleaning") == "Elite Temecula Carpet Cleaning"
+    assert _is_generic_name("Palm Desert, CA") and not _is_generic_name("Vista Point Plumbing")
+    # JSON-LD: an in-area branch wins over the head office
+    ld = parse_jsonld('<script type="application/ld+json">[' + ",".join(
+        '{"address":{"streetAddress":"1 A St","addressLocality":"%s","addressRegion":"CA"}}' % c
+        for c in ("Irvine", "Carlsbad")) + "]</script>")
+    assert (ld["city"], ld["state"]) == ("Carlsbad", "CA"), f"C10 fail: json-ld place {ld}"
+    # discovery reaches every city of the regions it names
+    queries = " | ".join(q for g in TRADE_GROUPS for k, v in g.items() if k[0] != "_" for q in v)
+    assert len(TRADE_GROUPS) == 16 and all(c in queries for r in DISCOVERY_REGIONS for c in r)
 
 
 def _test_c1_retention_and_cache_safety():
@@ -6251,10 +6469,7 @@ def apply_site_read(biz, sq):
     # recomputed only when the record is eligible; otherwise the next
     # load-time sweep routes it correctly.
     if biz.get("eligibility_state") == "research":
-        _state, _reason = assess_eligibility(
-            biz.get("url", "") or (biz.get("own_domains") or [""])[0],
-            biz.get("name", ""), biz.get("trade", ""),
-            biz.get("phones", []), biz.get("own_domains", []))
+        _state, _reason = _assess_record(biz)
         biz["eligibility_state"] = _state
         biz["eligibility_reason"] = _reason
         if _state == "eligible":
