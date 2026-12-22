@@ -166,6 +166,9 @@ def unconfirmed(row: dict) -> str:
 
 
 def build_evidence(rec: dict) -> str:
+    sq = rec.get("site_quality")
+    if isinstance(sq, dict) and "text_gz" in sq:     # compressed page text: unreadable in a note
+        rec = {**rec, "site_quality": {k: v for k, v in sq.items() if k != "text_gz"}}
     return json.dumps(rec, indent=2, sort_keys=True, ensure_ascii=False, default=str)
 
 

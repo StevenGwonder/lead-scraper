@@ -7,7 +7,9 @@ for automation gaps, scores buying readiness (0-100), delivers HTML report.
 Ponytail v9: dead code removed, ~1399 lines.
 """
 import argparse
+import base64
 import filecmp
+import gzip
 import json
 import os
 import re
@@ -20,7 +22,7 @@ import time
 import urllib.request
 import urllib.parse
 import urllib.error
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
@@ -1962,6 +1964,8 @@ FETCH_BUDGET = 400000        # bytes read per page. Was 150000 — raised by
 MAX_FETCHES = 4              # distinct URL fetches per business (candidates + subpages)
 NEGATIVE_SITE_COOLDOWN_DAYS = 7   # t_f8246d34: cool down blocked/unknown/down site results
 NEGATIVE_SITE_RECHECK_LIMIT = 3   # t_f8246d34: max negative-site re-checks per run (protects the cron cap)
+TEXT_EXTRACT_MAX_CHARS = 8000   # visible text kept per site (~4 KB gzipped+base64, so a
+                             # 900-record cache grows by at most ~4 MB)
 MAX_SUBPAGE_FETCHES = 2      # how many /contact + /about pages to pull in
 # T17: SPA bootstrap markers. A near-empty page carrying one of these is a
 # JS-rendered shell we couldn't read — UNKNOWN, not a thin/dead site.
@@ -2253,6 +2257,24 @@ def _parse_page(html):
             "srcs": p.srcs, "iframes": p.iframes, "hrefs": p.hrefs, "scripts": p.scripts}
 
 
+def _pack_text(text):
+    """Compact copy of what the audit read, so a later question about a lead can
+    be answered from the cache instead of another fetch. See unpack_text()."""
+    raw = text[:TEXT_EXTRACT_MAX_CHARS].encode("utf-8")
+    return base64.b64encode(gzip.compress(raw, 9, mtime=0)).decode("ascii")
+
+
+def unpack_text(packed):
+    return gzip.decompress(base64.b64decode(packed or "")).decode("utf-8") if packed else ""
+
+
+def _embed_hosts(pages, own_domain):
+    """Third-party hosts embedded in iframes (booking widgets, maps, portals)."""
+    hosts = [re.sub(r"^(?:https?:)?//", "", s, flags=re.I).split("/")[0].split("?")[0].lower()
+             for p in pages for s in p["iframes"] if re.match(r"(?:https?:)?//", s, re.I)]
+    return [h for h in dict.fromkeys(hosts) if h and not h.endswith(own_domain)][:12]
+
+
 def _visible_text(html):
     """What a visitor can read on a page (no script, no style, no markup)."""
     return _parse_page(html)["text"]
@@ -2514,6 +2536,7 @@ def check_website(domain, trade=""):
     # ── T15: pull in /contact and /about to fill contact/phone gaps ──
     combined = html
     pages = [home]           # parsed once each, reused by every text check below
+    scanned = [page["final_url"]]
     sub_links = []
     for href in re.findall(r'href=["\']([^"\']+)["\']', html, re.I):
         if any(k in href.lower() for k in ("contact", "about")):
@@ -2538,6 +2561,7 @@ def check_website(domain, trade=""):
             careers = _parse_page(car["html"])
             pages.append(careers)
             careers_url = car.get("final_url") or careers_link
+            scanned.append(careers_url)
             combined += "\n" + car["html"]
 
     for link in sub_links:
@@ -2547,6 +2571,7 @@ def check_website(domain, trade=""):
         sub = _fetch_html(link, retries=0)
         if sub["ok"]:
             pages.append(_parse_page(sub["html"]))
+            scanned.append(sub.get("final_url") or link)
             combined += "\n" + sub["html"]
     combined_lower = combined.lower()
     visible = " | ".join(p["text"] for p in pages)
@@ -2653,6 +2678,9 @@ def check_website(domain, trade=""):
             "has_outdated_email": has_outdated_email, "has_fax": has_fax,
             "socials": socials[:6],
             "block_rule": "",
+            # provenance: what this read was based on
+            "pages_scanned": scanned, "page_truncated": page_truncated,
+            "iframes": _embed_hosts(pages, base), "text_gz": _pack_text(visible),
             "address": jl["address"][:160], "city": jl["city"][:60], "state": jl["state"][:20],
             "observed_at": datetime.now(timezone.utc).isoformat()}
 
@@ -4553,6 +4581,7 @@ def _test_qc_fixes():
     _test_c9_platforms()
     _test_c6_unfreeze()
     _test_c7_search_outage_and_freshness()
+    _test_c8_provenance_and_repair_modes()
 
 
 def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", truncated=False, **subpages):
@@ -4885,6 +4914,50 @@ def _test_c7_search_outage_and_freshness():
     assert len(asked) == SIGNAL_MAX_FAILURES and not any(
         _check_is_fresh(b, k) for b in after.values() for k in ("hiring", "review")), \
         f"C7 fail: outage left {asked}"
+
+
+def _test_c8_provenance_and_repair_modes():
+    import unittest.mock as mock
+    sq = _read_fake_site(_FILLER + '<a href="/contact">Contact</a><iframe src="https://www.google.com/maps/embed?x"></iframe>'
+                         '<iframe src="/local.html"></iframe>', contact="<p>Ask for Zebulon</p>")
+    assert sq["pages_scanned"] == ["https://example-plumbing.com/", "https://example-plumbing.com/contact"] \
+        and sq["iframes"] == ["www.google.com"] and sq["page_truncated"] is False, f"C8 fail: provenance {sq}"
+    assert "Zebulon" in unpack_text(sq["text_gz"]) and unpack_text("") == ""
+    assert len(unpack_text(_pack_text("x" * 99999))) == TEXT_EXTRACT_MAX_CHARS, "C8 fail: extract not capped"
+    assert not {"text_gz", "pages_scanned", "iframes", "block_rule"} & AI_REVIEW_SUBSTANTIVE_KEYS
+
+    def rec(host, status, **kw):
+        return {"name": host.split(".")[0].title() + " Painting", "trade": "Painting", "url": host,
+                "own_domains": [host], "phones": ["(951) 225-1131"], "eligibility_state": "eligible",
+                "site_quality": {"status": status, "confidence": "high" if status == "up" else "low",
+                                 "website_score": 5 if status == "up" else -1, "automation_gaps": [],
+                                 "phones": ["(951) 225-1131"]}, **kw}
+
+    def fake(domain, trade=""):
+        return _base_result("unknown", "low", []) if domain.startswith("dead") else {**sq, "phones": ["(951) 225-1132"]}
+    quiet = mock.patch.dict(globals(), {"check_website": fake})
+    with quiet, mock.patch.object(time, "sleep"):
+        # --reverify-phones crashed on its first record (NameError: rec)
+        c = {"businesses": {"a": rec("acme.com", "up")}}
+        assert reverify_cached_contact_paths(c, limit=5) == 1 \
+            and c["businesses"]["a"]["phones"] == ["(951) 225-1132"], "C8 fail: --reverify-phones"
+        # --backfill-sites: blocked first, good reads survive a failed re-read
+        with _scratch_files():
+            c = {"businesses": {"up": rec("fine.com", "up"), "dead": rec("dead.com", "up"),
+                                "blocked": rec("wall.com", "blocked"),
+                                "new": rec("new.com", "up")}}
+            c["businesses"]["new"]["site_quality"]["block_rule"] = ""
+            backfill_sites(c, 1)
+            assert c["businesses"]["blocked"]["site_quality"]["status"] == "up", "C8 fail: blocked site not first"
+            done = backfill_sites(c, 9)
+            assert sum(done.values()) == 2 and c["businesses"]["dead"]["site_quality"]["status"] == "up" \
+                and CACHE_FILE.exists() and not backfill_sites(c, 9), f"C8 fail: backfill {done}"
+        # --coverage writes nothing unless told where
+        with _scratch_files() as td:
+            generate_coverage_report(c)
+            assert not list(td.rglob("*.json")), "C8 fail: --coverage wrote a file unasked"
+            generate_coverage_report(c, out_path=td / "x" / "cov.json")
+            assert (td / "x" / "cov.json").exists()
 
 
 def _test_c1_retention_and_cache_safety():
@@ -6703,7 +6776,7 @@ def reverify_cached_contact_paths(cache, limit=20):
         if not domain:
             continue
         sq = run_collector("website_check", check_website, domain,
-                           rec.get("trade", ""))
+                           biz.get("trade", ""))
         if not isinstance(sq, dict) or sq.get("status") != "up" \
                 or sq.get("confidence") != "high":
             continue  # unreadable now → leave the record exactly as it was
@@ -6730,6 +6803,42 @@ def reverify_cached_contact_paths(cache, limit=20):
         updated += 1
         time.sleep(1)  # be polite to small-business hosts
     return updated
+
+
+def backfill_sites(cache, limit):
+    """Re-read up to `limit` sites last read before the current audit rules.
+
+    Manual, opt-in (--backfill-sites N) and never part of a cron run. Order:
+    sites the old captcha rule called blocked, then firms freed from the old
+    directory flag, then the rest by score. A failed re-read never replaces a good
+    one. Checkpointed, and safe to stop and repeat until it reports 0 left."""
+    recent = (datetime.now(timezone.utc) - timedelta(days=NEGATIVE_SITE_COOLDOWN_DAYS)).isoformat()
+    todo = []
+    for biz in cache.get("businesses", {}).values():
+        sq = biz.get("site_quality") or {}
+        if (not sq or "block_rule" in sq or not biz.get("own_domains") or biz.get("_retired")
+                or biz.get("directory_record") or biz.get("eligibility_state") == "rejected"
+                or (biz.get("backfill_tried_at") or "") > recent):
+            continue
+        rank = 0 if sq.get("status") == "blocked" else 1 if biz.get("directory_cleared_at") else 2
+        todo.append((rank, -((biz.get("lead_score") or {}).get("score") or 0), biz))
+    todo.sort(key=lambda t: t[:2])
+    done = Counter()
+    for n, (_rank, _score, biz) in enumerate(todo[:max(0, limit)], 1):
+        was = biz["site_quality"].get("status")
+        sq = run_collector("website_check", check_website, biz["own_domains"][0], biz.get("trade", ""))
+        biz["backfill_tried_at"] = datetime.now(timezone.utc).isoformat()
+        if sq and (sq["status"] == "up" or was != "up"):
+            apply_site_read(biz, sq)
+            done[f"{was} -> {sq['status']}"] += 1
+        else:
+            done[f"{was} kept (re-read failed)"] += 1
+        if n % CHECKPOINT_EVERY == 0:
+            save_cache(cache)
+        time.sleep(1)       # be polite to small-business hosts
+    save_cache(cache)
+    log(f"Backfill: {dict(done)}; {max(0, len(todo) - limit)} left")
+    return done
 
 
 def generate_coverage_report(cache, out_path=None):
@@ -6986,6 +7095,10 @@ def main():
                              "site_quality was scored by the pre-fix phone "
                              "extractor, and re-derive their contact paths from "
                              "the live page. Bounded, network-using, idempotent.")
+    parser.add_argument("--backfill-sites", type=int, default=0, metavar="N",
+                        help="Re-read up to N sites last read before the current audit "
+                             "rules (previously blocked ones first) and save. Manual, "
+                             "network-using, not for cron; repeat until 0 are left.")
     parser.add_argument("--deadline-seconds", type=float, default=_default_deadline_seconds(),
                         help=f"Soft deadline for a crawl run (default {DEFAULT_DEADLINE_SECONDS:.0f}, "
                              f"env {DEADLINE_ENV}; 0 disables). Past it no new work starts: "
@@ -7013,6 +7126,10 @@ def main():
         if changed:
             save_cache(cache)
         log(f"Contact-path re-verification: {changed} records updated")
+        sys.exit(0)
+
+    if args.backfill_sites:
+        backfill_sites(load_cache(), args.backfill_sites)
         sys.exit(0)
 
     # SGW-939: coverage report from cache only — no crawl, no network.
