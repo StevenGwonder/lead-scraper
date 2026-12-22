@@ -39,7 +39,7 @@ def disagreements(vision_text, engine_gaps):
             out.add("Engine says NO booking system — a scheduling control IS visible on the page.")
     if "no click-to-call" in engine_gaps and re.search(r"phone number.{0,60}(top|header|corner|visible)", low):
         out.add("Engine says no click-to-call — a phone number IS prominent in the header.")
-    if "no CRM" in engine_gaps and "cannot-tell" not in low:
+    if any(g.startswith("no CRM") for g in engine_gaps) and "cannot-tell" not in low:
         out.add("Engine says no CRM — a CRM is not visually confirmable either way; do not lead with this.")
     return sorted(out)
 

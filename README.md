@@ -1,6 +1,6 @@
 # Lead Scraper
 
-Local business lead generation pipeline for North Web Pro. Scrapes SearXNG for businesses in a target ZIP code, audits their websites, and scores **buying readiness** — not website quality.
+Local business lead generation pipeline for North Web Pro. Scrapes SearXNG for businesses in Riverside County and northern San Diego County, audits their websites, and scores **buying readiness** — not website quality.
 
 North Web Pro **diagnoses and removes operational drag** — the manual work that
 slows a business down (phone answering, scheduling, intake, follow-up, data
@@ -13,7 +13,7 @@ they were to crawl.
 ## What It Does
 
 1. **Crawls** SearXNG for local businesses across trades and admin/ops verticals (plumbing, HVAC, accounting, law, insurance, property management, recruiting, and more)
-2. **Audits** each business website with deep fetching (150KB, 20s timeout, /contact + /about, JSON-LD parsing, JS-shell detection)
+2. **Audits** each business website with deep fetching (400 KB per page, 20s timeout, /contact + /about, JSON-LD parsing, JS-shell detection)
 3. **Scores** buying readiness on a 5-pillar model (see below) — only scoring what was actually observed
 4. **Reports** via styled HTML (North Web Pro branding) with pitch lines, Unverified bucket, and actionable sort order
 
@@ -23,15 +23,23 @@ Weights live in `SCORING` at the top of `local-biz-92562.py`. Edit there; see `P
 
 | Pillar | Max | What It Measures |
 |--------|-----|-----------------|
-| **Repetitive-work load** | 35 | Admin/ops trade (+25); appointment trade with no booking system (+10) |
-| **Named pain** | 25 | Responsiveness complaints in reviews — corroborated across ≥2 results |
-| **Growth & budget** | 25 | Hiring an automatable role (+25); generic hiring (+12); multi-location/phone (+8); trade prior (+5-8) |
-| **Digital footing** | 15 | Website score gap (verified only); down site capped at +3; blocked at +5 |
+| **Repetitive-work load** | 35 | Admin/ops trade (+25); appointment trade with no booking system (+10); observed load such as 24/7 lines, multi-city service or crews (up to +28); more than one phone line (+8) |
+| **Named pain** | 25 | Responsiveness complaints in ≥2 results that are confirmed to be about this business |
+| **Growth & budget** | 25 | Hiring an automatable role (+25 on its own site, +15 elsewhere); generic hiring (+12/+6, never less than the trade prior); trade prior (admin +8, appointment +5); observed multi-line scale (+20) |
+| **Digital footing** | 15 | Website score gap, fax, outdated email. A site we could not read earns nothing |
 | **Contactability** | gate | No phone AND no email → tier capped at Cold |
+
+**Whose evidence is it?** Every hiring/review row is stamped `entity_match`: `strong`
+(own domain, own phone, or full distinctive name plus a place in our area), `weak`
+(shown, never scored or pitched) or `reject` (a namesake elsewhere). Only `strong` scores.
+
+**What text counts?** Load signals and job roles are read from the text a visitor sees,
+not from scripts or styles. Platforms found on the site (ServiceTitan, AppFolio, …) are
+shown as "runs …" and earn no points.
 
 ### Tier rules
 
-- **Hot** = contactable AND (named pain OR automatable-role hiring OR verified admin/ops) AND total ≥ 65
+- **Hot** = contactable AND (named pain OR automatable-role hiring OR verified admin/ops OR substantial observed load) AND total ≥ 65
 - **Warm** = contactable AND total ≥ 40
 - **Cold** = everything else, including any non-contactable business
 - **Unverified** = site unreadable + no external signal + no contact info — collapsed in the report
@@ -40,9 +48,13 @@ Every Hot/Warm card shows a **"Pitch this:"** line derived from the top signal, 
 
 ## Architecture
 
-- **Incremental crawler**: 6 query groups (A-F) rotate across runs. Each run does 3-4 queries with 6-second delays to respect SearXNG rate limits.
+- **Incremental crawler**: 16 query groups (0-15) rotate, one per run, at most 8 queries each with 6-second delays. Groups 0-7 cover the Murrieta/Temecula core, 8-15 the rest of the service area. At 3 runs per weekday a full rotation takes 5-6 weekdays.
+- **Service area**: the `SERVICE_AREA` table at the top of the script. A published address decides first, then the business's own domain or name, then the area code. Out-of-area businesses go to research, they are not deleted.
+- **Signal sweep**: 12 hiring/review checks per run; one firm in three is an overdue re-check (14 days). A failed search leaves the firm unchecked and due.
+- **Time limit**: `--deadline-seconds` (default 360, env `LEAD_SCRAPER_DEADLINE_SECONDS`) ends a crawl cleanly before the 420 s cron kill. Finds and rotation are saved right after discovery.
 - **Zero LLM tokens at runtime**: All Python, deterministic. Runs via Hermes cron with `no_agent: true`. The optional AI reviewer (SGW-940) is opt-in, advisory, and never required for a report.
-- **JSON cache**: `~/.hermes/scripts/local-biz-cache.json` — Hot/Warm leads kept 30 days, Cold 7 days; signals pruned after 14 days
+- **JSON cache**: `~/.hermes/scripts/local-biz-cache.json`, written atomically. If it cannot be read, the run saves a copy as `reports/cache-corrupt-<time>.json` and exits 2; it never starts over from empty.
+- **Retention**: only businesses we read and scored Cold are pruned, 7 days after they last appeared in a search. Hot/Warm are kept while they hold that tier and 180 days after; never-read ones are kept; unreadable ones for 180 days. Signals and groups are pruned after 14 days.
 - **HTML reports**: Dark North Web Pro branded, written to `~/.hermes/scripts/reports/`
 - **pip allowed**: Install on Hermes before use; justify any new dep against what stdlib already does
 
@@ -91,8 +103,8 @@ Before any business can be owner-facing, it must pass a deterministic gate:
   platform is not the prospect), and directory/SEO listings. These never enter
   the cache at crawl time and are swept to Cold (score 0, evidence preserved)
   on every load.
-- **research** — no verified contact path yet, or no domain/identity to
-  verify. Routed to the collapsed "Research Needed" report section, never Warm.
+- **research** — no verified contact path yet, no domain/identity to verify, or
+  evidence that it is outside the service area. Routed to the collapsed "Research Needed" report section, never Warm.
 - **eligible** — distinct local operating business with a contact path.
 
 The gate re-runs on every cache load, so junk that slips crawl-time checks is
@@ -139,9 +151,22 @@ python3 local-biz-92562.py --weekly-brief --weekly-top 5   # fewer, still ≤10
 # Generate text briefing from cache
 python3 local-biz-92562.py --briefing
 
-# Force a specific query group (0-5)
+# Force a specific query group (0-15)
 python3 local-biz-92562.py --group 0 --html
+
+# Repository checks: no network, no live file written
+scripts/verify.sh
+
+# Manual repairs (network; save the cache; run outside cron times)
+python3 local-biz-92562.py --backfill-sites 40    # re-read sites audited under old rules; repeat until 0 left
+python3 local-biz-92562.py --reverify-phones 20
 ```
+
+### Labeling leads
+
+`python3 scripts/make-label-sheet.py --cache ~/.hermes/scripts/local-biz-cache.json --out label-sheet.html`
+writes a page with 40 mixed businesses and no scores. Open it, mark each one "Would call",
+"Maybe" or "No", and click **Download labels**. The cache is only read.
 
 ## Cron Configuration
 
@@ -149,10 +174,10 @@ python3 local-biz-92562.py --group 0 --html
 # Hermes cron job (already configured)
 job_id: 4b49f990a0cf
 name: 92562-local-biz-briefing
-schedule: "0 6,14,22 * * 1-5"  # 6AM, 2PM, 10PM PT weekdays
+schedule: "0 13,21,5 * * 1-5"  # UTC
 deliver: telegram:-1003876796934:187
 no_agent: true
-script: local-biz-92562.py
+script: 92562-local-biz-briefing.sh  # runs local-biz-92562.py --html --backup, then the CRM sync
 ```
 
 Delivery: the cron job's stdout is delivered as a text line (the script

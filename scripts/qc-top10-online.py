@@ -109,16 +109,16 @@ def main():
 
         # --- GAPS: re-test each claim on the LIVE page -----------------------
         gap_tests = {}
-        if "no marketing tools" in gaps:
+        if any(g.startswith("no marketing tools") for g in gaps):
             found = [t for t in ("hubspot", "mailchimp", "constantcontact", "klaviyo",
                                  "activecampaign", "marketo", "sendinblue", "brevo")
                      if t in low]
             gap_tests["no marketing tools"] = {"still_missing": not found, "found": found}
-        if "no CRM" in gaps:
+        if any(g.startswith("no CRM") for g in gaps):
             found = [t for t in ("hubspot", "salesforce", "zoho", "pipedrive", "insightly",
                                  "lessannoyingcrm", "creatio") if t in low]
             gap_tests["no CRM"] = {"still_missing": not found, "found": found}
-        if "no analytics" in gaps:
+        if any(g.startswith("no analytics") for g in gaps):
             found = [t for t in ("google-analytics", "googletagmanager", "gtag(", "gtag/js",
                                  "analytics.js", "plausible", "matomo", "fathom") if t in low]
             gap_tests["no analytics"] = {"still_missing": not found, "found": found}

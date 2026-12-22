@@ -88,7 +88,7 @@ for i, b in enumerate(elig[:10], 1):
         "no booking/chat system": (eng.BOOKING_MARKERS, "booking"),
     }
     for gap, (table, _) in checks.items():
-        if gap in gaps:
+        if any(g.startswith(gap) for g in gaps):    # cached wording: "no CRM seen on homepage"
             found = eng._detect_markers(low, table)
             gap_tests[gap] = {"engine_would_find": found, "false_gap": bool(found)}
     if "no click-to-call" in gaps:

@@ -144,7 +144,10 @@ def build_pitch(rec: dict) -> str:
     trade = rec.get("trade") or "Local business"
     sq = rec.get("site_quality") or {}
     ls = rec.get("lead_score") or {}
-    gaps = sq.get("automation_gaps") or []
+    # A CRM or mailing tool rarely shows on a homepage, so its absence there is not
+    # something to tell a prospect. "runs <platform>" is context, not a gap.
+    gaps = [g for g in sq.get("automation_gaps") or []
+            if not g.startswith(("no CRM", "no marketing", "runs "))]
     reasons = [re.sub(r"\s*\(\+?\d+\)\s*$", "", r).strip() for r in (ls.get("reasons") or [])]
     bits = []
     if gaps:
@@ -156,7 +159,16 @@ def build_pitch(rec: dict) -> str:
     return f"{trade} — {'; '.join(bits)}"
 
 
+def unconfirmed(row: dict) -> str:
+    """Search rows the engine could not tie to this business are shown, labelled."""
+    match = row.get("entity_match")
+    return "" if match in (None, "strong") else " _(not confirmed as this business)_"
+
+
 def build_evidence(rec: dict) -> str:
+    sq = rec.get("site_quality")
+    if isinstance(sq, dict) and "text_gz" in sq:     # compressed page text: unreadable in a note
+        rec = {**rec, "site_quality": {k: v for k, v in sq.items() if k != "text_gz"}}
     return json.dumps(rec, indent=2, sort_keys=True, ensure_ascii=False, default=str)
 
 
@@ -216,6 +228,8 @@ def research_body(rec: dict) -> str:
     if sq.get("load_signals"):
         for s in sq["load_signals"]:
             lines.append(f"- Load signal: {s.get('name')} (+{s.get('weight')}) — {s.get('reason')}")
+    if sq.get("has_platform"):
+        lines.append(f"- Runs on: {', '.join(sq['has_platform'])}")
     if sq.get("has_crm") or sq.get("has_booking_system"):
         lines.append(f"- Detected: CRM {sq.get('has_crm')} · booking {sq.get('has_booking_system')}")
     lines.append("")
@@ -225,14 +239,14 @@ def research_body(rec: dict) -> str:
     rs = rec.get("review_signals") or []
     if hs:
         for h in hs[:5]:
-            lines.append(f"- Hiring: [{h.get('title', 'job')}]({h.get('url', '')})")
+            lines.append(f"- Hiring: [{h.get('title', 'job')}]({h.get('url', '')}){unconfirmed(h)}")
     else:
         lines.append("- Hiring: none found")
     if rs:
         lines.append(f"- Reviews: {len(rs)} source(s)")
         for r in rs[:5]:
             comp = r.get("complaints") or []
-            lines.append(f"  - [{r.get('title', 'review')}]({r.get('url', '')})" + (f" — complaints: {comp}" if comp else ""))
+            lines.append(f"  - [{r.get('title', 'review')}]({r.get('url', '')})" + (f" — complaints: {comp}" if comp else "") + unconfirmed(r))
     else:
         lines.append("- Reviews: none found")
     lines.append("")

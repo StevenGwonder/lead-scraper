@@ -7,6 +7,9 @@ for automation gaps, scores buying readiness (0-100), delivers HTML report.
 Ponytail v9: dead code removed, ~1399 lines.
 """
 import argparse
+import base64
+import filecmp
+import gzip
 import json
 import os
 import re
@@ -19,8 +22,9 @@ import time
 import urllib.request
 import urllib.parse
 import urllib.error
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
 
 SEARXNG = "http://localhost:8888/search"
@@ -34,6 +38,46 @@ REPORT_DIR = Path(os.path.expanduser("~/.hermes/scripts/reports"))
 # process MEDIA: tags. Keep this one target — the README previously claimed a
 # different chat (-5131689526) which was stale.
 REPORT_TARGET = "telegram:-1003876796934:187"
+
+# ── RETENTION + RUN SAFETY (QC 2026-12-21, C1) ──────────────────────────
+# The old rule deleted anything not seen for 7 days (30 for Warm), including
+# records the website loop had never reached. Retention now only prunes records
+# we actually read AND judged Cold:
+#   never website-checked        -> kept until it is checked
+#   checked but never readable   -> RETENTION_UNREADABLE_DAYS since last_seen
+#   Warm/Hot                     -> kept while Warm/Hot, then for
+#                                   RETENTION_WARM_DAYS after it last was
+#   Cold and read                -> RETENTION_COLD_DAYS since last_seen
+RETENTION_COLD_DAYS = 7
+RETENTION_WARM_DAYS = 180
+RETENTION_UNREADABLE_DAYS = 180
+CHECKPOINT_EVERY = 5             # website/signal checks between cache saves
+# Hermes kills the cron job at 420 s. Stop starting new work at 360 s so the
+# save, the report and the Telegram send (30 s max) fit inside the cap.
+DEFAULT_DEADLINE_SECONDS = 360.0
+DEADLINE_ENV = "LEAD_SCRAPER_DEADLINE_SECONDS"
+_DEADLINE = None                 # time.monotonic() value; None = no deadline
+
+
+def _default_deadline_seconds():
+    try:
+        return float(os.environ[DEADLINE_ENV])
+    except (KeyError, ValueError):
+        return DEFAULT_DEADLINE_SECONDS
+
+
+def _time_left():
+    return float("inf") if _DEADLINE is None else _DEADLINE - time.monotonic()
+
+
+def _out_of_time():
+    return _time_left() <= 0
+
+
+def _nap(seconds):
+    """Polite delay that never sleeps past the soft deadline."""
+    time.sleep(max(0.0, min(seconds, _time_left())))
+
 
 # ── NOT REAL BUSINESSES ──
 AGGREGATOR_DOMAINS = {
@@ -243,6 +287,169 @@ def _is_generic_locator_title(name):
         bool(re.search(r"\b(directory|locator|finder|listings?|near me)\b", nm))
 
 
+# ── SERVICE AREA (QC 2026-12-21, C10) ──────────────────────────────────
+# All of Riverside County plus northern San Diego County. San Diego city, the
+# South Bay and East County are out. Edit the territory here and nowhere else.
+SERVICE_AREA = {
+    "riverside_sw": ("murrieta", "murrieta hot springs", "temecula", "wildomar", "menifee",
+                     "lake elsinore", "canyon lake", "sun city", "winchester", "french valley",
+                     "homeland", "romoland", "nuevo", "quail valley", "lakeland village", "de luz"),
+    "riverside_w": ("riverside", "corona", "norco", "eastvale", "jurupa valley", "moreno valley",
+                    "perris", "mead valley", "temescal valley", "home gardens", "mira loma"),
+    "riverside_e": ("hemet", "san jacinto", "beaumont", "banning", "calimesa", "cherry valley",
+                    "cabazon", "idyllwild", "anza", "aguanga", "palm springs", "desert hot springs",
+                    "cathedral city", "rancho mirage", "palm desert", "indian wells", "la quinta",
+                    "indio", "coachella", "thousand palms", "thermal", "mecca", "blythe",
+                    "bermuda dunes", "desert center"),
+    "sd_coast": ("oceanside", "carlsbad", "vista", "san marcos", "encinitas", "del mar",
+                 "solana beach", "rancho santa fe", "camp pendleton", "leucadia",
+                 "cardiff by the sea"),
+    "sd_inland": ("escondido", "poway", "rancho bernardo", "fallbrook", "bonsall",
+                  "valley center", "ramona", "rainbow", "pala", "pauma valley", "julian",
+                  "borrego springs", "warner springs", "santa ysabel", "ranchita",
+                  "palomar mountain"),
+}
+LOCAL_CITIES = tuple(c for region in SERVICE_AREA.values() for c in region)
+LOCAL_REGIONS = ("riverside county", "southwest riverside", "north san diego county",
+                 "northern san diego county", "north county san diego", "san diego north county",
+                 "coachella valley", "temecula valley")
+# In-area names that are also other places, surnames or plain words. In running
+# text they only count next to California context ("Vista, CA"); a structured
+# address needs no such help.
+AMBIGUOUS_LOCAL = {
+    "sun city", "winchester", "homeland", "nuevo", "canyon lake", "riverside", "corona",
+    "home gardens", "san jacinto", "beaumont", "banning", "cherry valley",
+    "anza", "palm springs", "la quinta", "thermal", "mecca", "blythe", "oceanside",
+    "carlsbad", "vista", "san marcos", "del mar", "valley center", "ramona", "rainbow",
+    "pala", "julian",
+}
+# Bare "san diego" is deliberately absent: the north of that county is ours, so
+# the words alone say nothing. A San Diego street address is still out of area.
+OUT_OF_AREA_CITIES = (
+    "new york", "brooklyn", "queens", "bronx", "staten island", "long island",
+    "san antonio", "austin", "houston", "dallas", "fort worth", "el paso",
+    "fayetteville", "chicago", "seattle", "portland", "denver", "phoenix",
+    "las vegas", "miami", "orlando", "tampa", "atlanta", "boston", "philadelphia",
+    "jensen beach", "tulsa", "oklahoma city",
+    "san francisco", "oakland", "san jose", "sacramento", "fresno", "bakersfield", "campbell",
+    # south bay, east county and San Diego city neighbourhoods
+    "chula vista", "el cajon", "la mesa", "national city", "imperial beach", "santee",
+    "lakeside", "spring valley", "lemon grove", "coronado", "jamul", "la jolla", "san ysidro",
+    # Los Angeles, Orange, San Bernardino, Ventura and Santa Barbara counties
+    "los angeles", "long beach", "santa clarita", "pasadena", "glendale", "torrance",
+    "alhambra", "burbank", "pomona", "whittier", "downey", "inglewood", "santa monica",
+    "beverly hills", "west covina", "palmdale", "lancaster",
+    "anaheim", "santa ana", "irvine", "newport beach", "corona del mar", "costa mesa",
+    "huntington beach", "garden grove", "fullerton", "orange", "tustin", "mission viejo",
+    "laguna niguel", "laguna hills", "laguna beach", "san clemente", "dana point",
+    "lake forest", "aliso viejo", "san juan capistrano", "yorba linda",
+    "san bernardino", "ontario", "rancho cucamonga", "fontana", "rialto", "redlands",
+    "yucaipa", "upland", "chino", "chino hills", "victorville", "hesperia", "apple valley",
+    "ventura", "oxnard", "thousand oaks", "simi valley", "santa barbara",
+)
+# Out-of-area names that are also surnames or brand words ("Austin Law",
+# "Phoenix Restoration"): they need "in Austin" or "Austin, TX". "campbell" stays
+# strict on purpose: a Campbell, CA bookkeeper did surface in Murrieta queries.
+AMBIGUOUS_OUT = {
+    "queens", "austin", "houston", "dallas", "chicago", "portland", "denver", "phoenix",
+    "orlando", "boston", "lakeside", "spring valley", "coronado", "lancaster",
+    "alhambra", "glendale", "orange", "ontario", "ventura", "lake forest", "apple valley",
+}
+# Longer names that merely contain one of ours.
+GEO_DECOYS = ("la vista", "buena vista", "sierra vista", "monte vista", "alta vista",
+              "isla vista", "vista del", "corona ave", "corona avenue",
+              "riverside ave", "riverside avenue", "riverside dr", "riverside drive")
+US_STATES = {
+    "AL": "alabama", "AK": "alaska", "AZ": "arizona", "AR": "arkansas", "CO": "colorado",
+    "CT": "connecticut", "DE": "delaware", "FL": "florida", "GA": "georgia", "HI": "hawaii",
+    "ID": "idaho", "IL": "illinois", "IN": "indiana", "IA": "iowa", "KS": "kansas",
+    "KY": "kentucky", "LA": "louisiana", "ME": "maine", "MD": "maryland",
+    "MA": "massachusetts", "MI": "michigan", "MN": "minnesota", "MS": "mississippi",
+    "MO": "missouri", "MT": "montana", "NE": "nebraska", "NV": "nevada",
+    "NH": "new hampshire", "NJ": "new jersey", "NM": "new mexico", "NY": "new york",
+    "NC": "north carolina", "ND": "north dakota", "OH": "ohio", "OK": "oklahoma",
+    "OR": "oregon", "PA": "pennsylvania", "RI": "rhode island", "SC": "south carolina",
+    "SD": "south dakota", "TN": "tennessee", "TX": "texas", "UT": "utah", "VT": "vermont",
+    "VA": "virginia", "WA": "washington", "WV": "west virginia", "WI": "wisconsin",
+    "WY": "wyoming", "DC": "district of columbia",
+}  # California is ours, so it is not in this table
+# Rancho Bernardo has San Diego postal addresses; these two ZIPs are in area.
+LOCAL_ZIPS = ("92127", "92128")
+
+
+def _alternation(words):
+    return "|".join(re.escape(w).replace(r"\ ", r"[\s-]+") for w in sorted(words, key=len, reverse=True))
+
+
+_LOCAL_CITY_ALT = _alternation(LOCAL_CITIES)
+_GEO_RE = re.compile(r"\b(?:(?P<decoy>" + _alternation(GEO_DECOYS) + r")|(?P<region>"
+                     + _alternation(LOCAL_REGIONS) + r")|(?P<out>" + _alternation(OUT_OF_AREA_CITIES)
+                     + r")|(?P<local>" + _LOCAL_CITY_ALT + r"))\b", re.I)
+_CA_AFTER_RE = re.compile(r"[\s,]*(?:ca|calif|california|9[0-6]\d{3})\b", re.I)
+_CA_CONTEXT_RE = re.compile(r"\bCA\b|\bcalifornia\b|\bsan diego\b|\binland empire\b", re.I)
+# Two-letter codes are matched in capitals after a comma: "Corona, or Norco"
+# is not Oregon.
+_OTHER_STATE_AFTER_RE = re.compile(
+    r"\s*,\s*(?:(?:" + "|".join(US_STATES) + r")\b|(?i:" + _alternation(US_STATES.values()) + r")\b)"
+    r"|\s+(?:" + "|".join(US_STATES) + r")\s+\d{5}\b")
+
+
+def _geo_mentions(text):
+    """(names a service-area place, names a place outside it) for free text."""
+    text = text or ""
+    local = foreign = False
+    maybe = False
+    for m in _GEO_RE.finditer(text):
+        kind = m.lastgroup
+        name = " ".join(re.split(r"[\s-]+", m.group(0).lower()))
+        after = text[m.end():m.end() + 24]
+        if kind == "region":
+            local = True
+        elif kind == "local":
+            if _OTHER_STATE_AFTER_RE.match(after):
+                foreign = True              # "Menifee, AR", "Vista, NY"
+            elif name not in AMBIGUOUS_LOCAL or _CA_AFTER_RE.match(after):
+                local = True
+            else:
+                maybe = True
+        elif kind == "out":
+            if (name not in AMBIGUOUS_OUT or _CA_AFTER_RE.match(after)
+                    or _OTHER_STATE_AFTER_RE.match(after)
+                    or re.search(r"\b(?:in|near|serving|city of)\s+$", text[:m.start()], re.I)):
+                foreign = True
+    if maybe and _CA_CONTEXT_RE.search(text):
+        local = True
+    return local, foreign
+
+
+def _mentions_out_of_area(combined):
+    """True when a source is about a far-away place and names none of ours."""
+    local, foreign = _geo_mentions(combined)
+    return foreign and not local
+
+
+def _address_verdict(loc):
+    """'local' / 'out_of_area' / '' for a structured {address, city, state}.
+
+    A published address is an observation, so any other California city is out
+    of area. No city, or no readable one, is '' — unknown, never a negative."""
+    loc = loc or {}
+    city = " ".join(re.split(r"[\s-]+", str(loc.get("city") or "").strip().lower()))
+    state = str(loc.get("state") or "").strip().lower().rstrip(".")
+    address = str(loc.get("address") or "")
+    if state and state not in ("ca", "calif", "california", "us-ca"):
+        other = state.upper() in US_STATES or state in US_STATES.values()
+        return "out_of_area" if other else ""
+    if city in LOCAL_CITIES or any(re.search(rf"\b{z}\b", address) for z in LOCAL_ZIPS):
+        return "local"
+    if not city:
+        local, foreign = _geo_mentions(address)
+        return "local" if local else "out_of_area" if foreign else ""
+    if city in OUT_OF_AREA_CITIES or city == "san diego" or state:
+        return "out_of_area"
+    return ""
+
+
 # SGW-864: cleaned names that are SEO titles, not business brands.
 # These are rejected in the crawl loop and downgraded in the cache sweep.
 GENERIC_BUSINESS_NAME_PATTERNS = [
@@ -253,20 +460,18 @@ GENERIC_BUSINESS_NAME_PATTERNS = [
     r'law|attorney|lawyer|consulting|recruiting|property management|home|care)$',
     # "X in City" / "X Near ..." / "X Services" with no brand token
     r'^(home repairs?|handyman services?|plumbing services?|ac repair|repair|services?)\s+(near|nearby|around|in)\b',
-    r'^[a-z]+ in (murrieta|temecula|wildomar|menifee|lake elsinore)',
+    rf'^[a-z]+ in ({_LOCAL_CITY_ALT})\b',
     # NWP-LEAD-19: a bare "City, CA" page title is a location fragment, NOT a
     # business name. Real examples in the new verticals: "Murrieta, CA" and
     # "Temecula, CA" entered as eligible garage-door companies. The existing
     # rules only caught "<word> in <city>" and "<word> near <city>".
-    r'^(murrieta|temecula|wildomar|menifee|lake elsinore|hemet|perris|'
-    r'fallbrook|escondido|corona|riverside|sun city|winchester|french valley)'
-    r'(\s*,)?\s*(ca|california|9256\d|9259\d)?\s*$',
+    rf'^({_LOCAL_CITY_ALT}|{_alternation(LOCAL_REGIONS)})(\s*,)?\s*(ca|california|92\d\d\d)?\s*$',
     # "<service> in <City>, CA" and "<service>, <City> CA" title shapes that
     # slipped past the ^[a-z]+ in <city> rule when a state suffix followed.
     r'^(solar|pool|pools|garage doors?|water damage|mold|restoration|concrete|'
     r'fencing|flooring|windows|excavation|roofing|painting)\s*'
     r'(in|near|serving)?\s*[a-z ]*,?\s*(ca|california)\s*$',
-    r'^[a-z]+ (near|nearby|around) (me|murrieta|temecula|wildomar)',
+    rf'^[a-z]+ (near|nearby|around) (me|{_LOCAL_CITY_ALT})\b',
     r'^(best|top) .+ (in|near) ',
     # SGW-864 round 3: bare trade+suffix, service-description names, list pages
     r'^(bookkeeping|accounting|tax|insurance|property management|staffing|recruiting|consulting)\s+(service|services|firm|firms|agency|agencies|company|companies|solutions?|group|pros?|professionals?)$',
@@ -287,29 +492,6 @@ GENERIC_NAME_TOKENS = {
     "systems", "system", "technologies", "technology", "management", "managing",
     "team", "the", "and", "for", "with", "your", "you", "our", "are",
 }
-
-# SGW-864/865: geography gate. Signals that explicitly mention a far-away
-# city (and none of our local cities) are noise, not evidence about a local
-# business. Covers the benchmark's ZipRecruiter/Yelp cross-geography leaks.
-LOCAL_CITIES = ("murrieta", "temecula", "wildomar", "menifee", "lake elsinore",
-                "lake elsinore ca", "riverside county", "southwest riverside")
-OUT_OF_AREA_CITIES = (
-    "new york", "brooklyn", "queens", "bronx", "staten island", "long island",
-    "san antonio", "austin", "houston", "dallas", "fort worth", "el paso",
-    "fayetteville", "chicago", "seattle", "portland", "denver", "phoenix",
-    "las vegas", "miami", "orlando", "tampa", "atlanta", "boston", "philadelphia",
-    "san francisco", "oakland", "san jose", "sacramento", "fresno", "bakersfield",
-    "los angeles", "long beach", "anaheim", "santa ana", "irvine", "san diego",
-    "campbell", "san jose", "santa clarita", "pasadena", "glendale", "torrance",
-)
-
-def _mentions_out_of_area(combined):
-    """True when a signal source is about a far-away city, not our geography.
-    Foreign city mentioned AND no local city mentioned → noise."""
-    combined_l = (combined or "").lower()
-    if any(c in combined_l for c in LOCAL_CITIES):
-        return False
-    return any(c in combined_l for c in OUT_OF_AREA_CITIES)
 
 def _signal_recency(title, snippet=""):
     """SGW-865: classify a hiring/posted signal by how fresh it is.
@@ -440,22 +622,15 @@ def _domain_labels(domain):
     return "", d
 
 
-# SGW-946: target market. Murrieta / Temecula valley plus the surrounding
-# Southern California exchanges a local business would plausibly publish.
-# Toll-free codes (800/833/844/855/866/877/888) are deliberately ABSENT: they
-# are national and carry no geographic information.
-TARGET_MARKET_AREA_CODES = {
-    "951",  # Riverside / Temecula / Murrieta (the core market)
-    "949",  # south Orange County — overlaps the corridor
-    "760",  # north San Diego / Palm Desert
-    "909",  # San Bernardino / Riverside
-    "714",  "657", "658",  # Orange County
-    "626",  # San Gabriel Valley
-    "619",  "858",  # San Diego
-    "310",  "323",  "213",  # LA basin
-    "805",  # Ventura / Santa Barbara
-    "661",  # Antelope Valley
-}
+# SGW-946 / C10: area codes of the service area (see SERVICE_AREA). Toll-free
+# codes are deliberately ABSENT: they carry no geographic information.
+CORE_AREA_CODES = {"951"}                       # Riverside County only
+SHARED_AREA_CODES = {
+    "909",         # mostly San Bernardino County, some west Riverside
+    "760", "442",  # north San Diego County and the desert, but also Imperial/Inyo
+    "858",         # Poway / Rancho Bernardo / Del Mar, but also San Diego city
+}                  # a published address outside the area outranks these
+TARGET_MARKET_AREA_CODES = CORE_AREA_CODES | SHARED_AREA_CODES
 TOLL_FREE_AREA_CODES = {"800", "833", "844", "855", "866", "877", "888"}
 
 
@@ -483,60 +658,55 @@ def _area_code(phone):
     return "" if code[0] in "01" else code
 
 
-def geo_verdict(phones, own_domains=None):
-    """SGW-946: is this prospect in the target market?
+def geo_verdict(phones, own_domains=None, name="", location=None):
+    """SGW-946 / C10: is this prospect in the service area?
 
-    Returns one of:
-      'local'        at least one target-market area code
-      'out_of_area'  a real geographic area code, but none in the market
-      'unknown'      only toll-free numbers, or nothing usable
+    Returns 'local', 'out_of_area' or 'unknown'. Strongest evidence first:
+      1. a published address in the area
+      2. the business's own domain or name names a place in the area
+         (a URL *path* does not count — that is a national chain's branch page)
+      3. a 951 number
+      4. a published address outside the area
+      5. a 909/760/442/858 number (codes shared with places outside the area)
+      6. any other geographic area code -> out_of_area
 
     'out_of_area' is the only state that should ever demote a record, and even
-    then it is routed to research rather than deleted — a business may be local
-    and simply publish a national line. 'unknown' is exactly that: unknown, and
-    must not be treated as absence (AGENTS.md §1b).
+    then it is routed to research, not deleted: a local business can publish an
+    out-of-area number (Google Voice, an owner's old mobile). 'unknown' is
+    exactly that and must not be treated as absence (AGENTS.md §1b).
     """
     codes = {c for c in (_area_code(p) for p in (phones or [])) if c}
-    if codes & TARGET_MARKET_AREA_CODES:
+    address = _address_verdict(location)
+    if (address == "local" or _names_target_market(own_domains)
+            or _geo_mentions(name)[0] or codes & CORE_AREA_CODES):
         return "local"
-
-    # A local business can publish an out-of-area number — a Google Voice line,
-    # an owner who kept their old mobile, a centralised booking number. Area
-    # code is therefore not the only geographic evidence, and demoting on it
-    # alone costs real leads. QC found 3: murrietaproroofing.com ("Murrieta
-    # Roofing Contractors", phone 612 - Minneapolis), temeculapropainters.com,
-    # temeculacpafirm.com. When the prospect's OWN NAME OR DOMAIN names the
-    # market, that is first-party geographic evidence and it outranks the
-    # phone. (A URL *path* like /locations/murrieta-ca/ does NOT count — that is
-    # a national chain's branch page, which is exactly what this gate should
-    # catch.)
-    if own_domains is not None and _names_target_market(own_domains):
+    if address == "out_of_area":
+        return "out_of_area"
+    if codes & SHARED_AREA_CODES:
         return "local"
-
-    geographic = codes - TOLL_FREE_AREA_CODES
-    if geographic:
-        return "out_of_area"      # a real area code, just not ours
-    return "unknown"              # toll-free only / nothing usable
+    return "out_of_area" if codes - TOLL_FREE_AREA_CODES else "unknown"
 
 
-# SGW-946b: market terms that, when they appear in a business's own DOMAIN, are
-# first-party evidence of local presence.
+# SGW-946b: service-area names that, inside a business's own DOMAIN, are
+# first-party evidence of local presence. Domains have no word breaks, so only
+# names that are unmistakable as a substring are listed ("vista" and "corona"
+# are not; "themetalshop" contains "hemet").
 MARKET_NAME_TERMS = (
     "murrieta", "temecula", "menifee", "wildomar", "elsinore", "frenchvalley",
-    "sun city", "winchester", "9256", "9259",
+    "winchester", "9256", "9259", "riversidecounty", "morenovalley", "jurupa", "eastvale",
+    "calimesa", "idyllwild", "aguanga", "palmsprings", "palmdesert", "cathedralcity",
+    "ranchomirage", "indianwells", "coachella", "escondido", "encinitas", "fallbrook",
+    "bonsall", "poway", "solanabeach", "ranchosantafe", "ranchobernardo", "paumavalley",
+    "borregosprings", "northcountysd", "northcountysandiego",
 )
 
 
 def _names_target_market(own_domains):
-    """True when an own DOMAIN (not a URL path) names the target market."""
-    for d in (own_domains or []):
-        h = str(d).lower()
-        if any(t in h for t in MARKET_NAME_TERMS):
-            return True
-    return False
+    """True when an own DOMAIN (not a URL path) names the service area."""
+    return any(t in str(d).lower() for d in (own_domains or []) for t in MARKET_NAME_TERMS)
 
 
-def assess_eligibility(url, name="", trade="", phones=None, own_domains=None):
+def assess_eligibility(url, name="", trade="", phones=None, own_domains=None, location=None):
     """SGW-941: deterministic first-line eligibility gate.
 
     Returns ("eligible"|"research"|"rejected", reason). A prospect is
@@ -599,13 +769,31 @@ def assess_eligibility(url, name="", trade="", phones=None, own_domains=None):
     #    either way (a Murrieta plumber can publish one), so a record with a
     #    toll-free number and no local number is routed to "research", never
     #    rejected — no evidence is not negative evidence (AGENTS.md §1b).
-    geo = geo_verdict(phones, own_domains)
+    #    A name only counts when it was read off the site's home page: the title
+    #    of a deeper page ("Murrieta Fence Installation" on a Texas franchise's
+    #    /murrieta/ page) names the page, not the business.
+    is_home = "/" not in re.sub(r'^https?://', '', url_l).split("?")[0].rstrip("/")
+    geo = geo_verdict(phones, own_domains, name if is_home else "", location)
     if geo == "out_of_area":
+        if _address_verdict(location) == "out_of_area":
+            return "research", "published address is outside the service area"
         return "research", "no target-market area code (out-of-area only)"
     if geo == "unknown":
         return "research", "no local area code — market unverified"
 
     return "eligible", "distinct local operating business"
+
+
+def _assess_record(biz):
+    """assess_eligibility() for a cached record."""
+    state, reason = assess_eligibility(
+        biz.get("url", "") or (biz.get("own_domains") or [""])[0],
+        biz.get("name", ""), biz.get("trade", ""),
+        biz.get("phones", []), biz.get("own_domains", []), biz.get("site_quality"))
+    if state == "eligible" and biz.get("directory_record"):
+        # flagged on load for an out-of-area name or URL; the phone alone passes
+        return "research", "name or web address is outside the service area"
+    return state, reason
 
 
 def apply_eligibility_sweep(cache):
@@ -625,10 +813,7 @@ def apply_eligibility_sweep(cache):
         if biz.get("_retired"):
             counts["rejected"] = counts.get("rejected", 0) + 1
             continue
-        url = biz.get("url", "") or (biz.get("own_domains") or [""])[0]
-        state, reason = assess_eligibility(
-            url, biz.get("name", ""), biz.get("trade", ""),
-            biz.get("phones", []), biz.get("own_domains", []))
+        state, reason = _assess_record(biz)
         biz["eligibility_state"] = state
         biz["eligibility_reason"] = reason
         counts[state] = counts.get(state, 0) + 1
@@ -786,8 +971,8 @@ AGGREGATOR_TITLE_PATTERNS = [
 ]
 
 # ── TRADE QUERIES — SPLIT INTO ROTATION GROUPS ──
-# Fix 5: expanded to cover neighboring cities (Wildomar, Menifee, Lake Elsinore)
-# Phase 2: expanded to 6 groups (A-F) — trades + admin/operations businesses
+# One group per run. A-H cover the Murrieta/Temecula core; the groups appended
+# below the table cover the rest of SERVICE_AREA.
 TRADE_GROUPS = [
     # Group A: Plumbing + HVAC
     {"Plumbing": ["plumber Murrieta CA", "plumber Temecula CA", "plumber Wildomar CA"],
@@ -852,6 +1037,32 @@ TRADE_GROUPS = [
      "Excavation": ["excavation contractor Murrieta CA"],
      "_signals": True},
 ]
+# ── C10: the rest of the service area ──────────────────────────────────
+# Two groups per region (field trades, then office trades), one query per trade,
+# with the region's cities dealt out in turn. New groups only: one group runs per
+# cron run, so 16 groups at 3 runs per weekday come round every 5-6 weekdays
+# (8 groups took 2-3), and queries per run do not rise.
+TRADE_GROUP_MAX_QUERIES = 8     # 6 s SearXNG delay each; asserted in --self-check
+DISCOVERY_REGIONS = (
+    ("Riverside", "Corona", "Norco", "Eastvale", "Moreno Valley", "Perris"),
+    ("Hemet", "San Jacinto", "Beaumont", "Banning", "Palm Springs", "Palm Desert", "Indio"),
+    ("Oceanside", "Carlsbad", "Vista", "San Marcos", "Encinitas"),
+    ("Escondido", "Poway", "Ramona", "Fallbrook"),
+)
+REGION_TRADE_QUERIES = (
+    {"Plumbing": "plumber", "HVAC": "HVAC repair", "Electrical": "electrician",
+     "Roofing": "roofing contractor", "Landscaping": "landscaping", "Painting": "painting contractor",
+     "Auto Repair": "auto repair", "Tree Service": "tree service"},
+    {"Accounting": "accounting firm", "Law Office": "law office", "Insurance": "insurance agency",
+     "Property Management": "property management", "Recruiting": "staffing agency",
+     "Consulting": "business consulting", "Carpet Cleaning": "carpet cleaning", "Handyman": "handyman"},
+)
+for _cities in DISCOVERY_REGIONS:
+    _n = 0
+    for _trades in REGION_TRADE_QUERIES:
+        TRADE_GROUPS.append({t: [f"{q} {_cities[(_n + i) % len(_cities)]} CA"]
+                             for i, (t, q) in enumerate(_trades.items())})
+        _n += len(_trades)
 
 # Admin/operations trades get higher automation demand bonus in scoring
 ADMIN_TRADES = {"Accounting", "Law Office", "Insurance", "Property Management",
@@ -962,6 +1173,13 @@ LOAD_SIGNALS = {
         "permit- or inspection-driven scheduling",
     ),
 }
+# "24/7 client access", "portal available 24/7", "log in 24/7": software uptime,
+# not a person answering the phone. Such a match is skipped unless the same
+# phrase names emergency work ("24/7 emergency service").
+LOAD_IGNORE_NEAR = re.compile(r"client access|\bportal\b|your project|\blog[\s-]?in\b", re.I)
+LOAD_IGNORE_WINDOW = 80
+LOAD_IGNORE_EXCEPT = re.compile(r"^\W*(?:\w+\W+){0,2}?(?:emergency|repair|dispatch)", re.I)
+
 # "no online booking" is manual-scheduling evidence for ANY trade. Appointment
 # trades already receive their own +10 award for it, so this load version is
 # applied only to NON-appointment trades to avoid double-counting.
@@ -1001,6 +1219,25 @@ HIRING_VERBS = [
     "apply now", "apply today", "open position", "job opening",
     "career opportunity", "careers at", "work with us",
 ]
+
+
+
+def _phrase_re(phrases):
+    """Whole-phrase matcher (singular or plural). A bare substring test read a hiring role into every
+    page whose JavaScript calls `dispatchEvent`."""
+    return re.compile(r"(?<![\w-])(" + "|".join(
+        re.escape(p) for p in sorted(phrases, key=len, reverse=True))
+        + r")(?:s|resentatives?)?(?![\w-])", re.I)
+
+
+AUTOMATABLE_ROLE_RE = _phrase_re(AUTOMATABLE_ROLES)
+HIRING_VERB_RE = _phrase_re(HIRING_VERBS)
+
+
+def _phrase_hits(rx, text):
+    """Distinct phrases of a _phrase_re matcher found in text, in page order."""
+    return list(dict.fromkeys(m.group(1).lower() for m in rx.finditer(text or "")))
+
 
 # NWP-LEAD-15/18 (2026-09-12): first-party careers/apply page discovery.
 #
@@ -1076,6 +1313,37 @@ BOOKING_MARKERS = {
     "bookeo": "Bookeo", "opencare": "OpenCare", "dentaloffice": "DentalOffice",
     "mindbody": "Mindbody", "mbo": "Mindbody",
 }
+BOOKING_MARKERS.update({
+    "scheduleengine": "ScheduleEngine", "servicetitan.com/webscheduler": "ServiceTitan Scheduler",
+    "book.housecallpro.com": "Housecall Pro", "online-booking.housecallpro.com": "Housecall Pro",
+    "clienthub.getjobber.com": "Jobber", "leadconnectorhq.com/widget/booking": "GoHighLevel Calendar",
+})
+# C9: trade/office platforms a business runs on. Display only, no points: it tells
+# the caller what an integration would have to work with. name -> vendor domains.
+FIELD_PLATFORM_MARKERS = {
+    "Buildertrend": ("buildertrend.net", "buildertrend.com"),
+    "JobTread": ("jobtread.com",),
+    "Procore": ("procore.com",),
+    "ServiceTitan": ("servicetitan.com",),
+    "Jobber": ("getjobber.com",),
+    "Housecall Pro": ("housecallpro.com",),
+    "AppFolio": ("appfolio.com",),
+    "Buildium": ("managebuilding.com", "buildium.com"),
+    "Clio": ("clio.com",),
+    "Lawmatics": ("lawmatics.com",),
+    "TaxDome": ("taxdome.com",),
+    "EZLynx": ("ezlynx.com",),
+    "GoHighLevel": ("leadconnectorhq.com", "msgsndr.com", "gohighlevel.com"),
+}
+# Domains that only ever serve customers' own portals, forms or widgets.
+PLATFORM_PRODUCT_DOMAINS = {"buildertrend.net", "managebuilding.com", "leadconnectorhq.com", "msgsndr.com"}
+# Vendors that give each customer a subdomain: acme.appfolio.com, acme.taxdome.com.
+PLATFORM_TENANT_DOMAINS = {"appfolio.com", "taxdome.com"}
+PLATFORM_PORTAL_SUBDOMAINS = {"app", "book", "online-booking", "client", "clienthub", "customer", "login",
+                              "portal", "my", "secure", "grow"}
+# A link here is marketing, a partner badge or a directory profile, not usage.
+PLATFORM_MARKETING_SUBDOMAINS = {"", "www", "go", "info", "blog", "help", "support", "learn", "network",
+                                 "community", "marketplace", "get", "pages", "resources", "status"}
 # Outdated email providers — digital laggard signal
 OUTDATED_EMAIL_DOMAINS = ("hotmail.com", "aol.com", "yahoo.com", "hotmail", "aol", "yahoo")
 # ── Review complaint keywords — negative review buying signal (SGW-949) ──
@@ -1160,8 +1428,10 @@ NAME_SUFFIXES = [
 # cap with a bounded sweep that eventually reaches every eligible prospect.
 SIGNAL_RECHECK_DAYS = 14       # freshness window — re-run checks older than this
 SIGNAL_SWEEP_LIMIT = 12        # eligible prospects processed per run
+SIGNAL_STALE_EVERY = 3         # 1 firm in 3 is an overdue re-check (4 of the 12 checks)
+SIGNAL_MAX_FAILURES = 3        # searches failing in a row = outage: stop the sweep
 SIGNAL_COVERAGE_TARGET = 90    # % of eligible prospects to reach (report only)
-SIGNAL_COVERAGE_REPORT = "~/.hermes/scripts/reports/coverage-report.json"
+SIGNAL_COVERAGE_REPORT = "coverage-report.json"   # in REPORT_DIR; written by crawl runs only
 
 # ── SCORING MODEL ──────────────────────────────────────────────────────
 # Edit the ICP philosophy here — see PRD.md §2.
@@ -1209,8 +1479,6 @@ SCORING = {
     },
     "digital_footing": {        # T2: Enough maturity to integrate with? Real gaps?
         "max": 15,
-        "site_down": 3,                 # T2: cap — down alone can never reach Hot
-        "site_blocked": 5,              # T2: cap — blocked alone can never reach Hot
         "ws_low": 15,                   # website_score <= 1 (verified site)
         "ws_2": 8,
         "ws_3": 4,
@@ -1302,7 +1570,9 @@ def run_collector(name, fn, *args, **kwargs):
     if not collector_enabled(name):
         log(f"collector disabled: {name}")
         return None
-    timeout_s = COLLECTORS.get(name, {}).get("timeout_s", 120)
+    # A collector may not outlive the run's soft deadline: one dead website can
+    # otherwise burn its full 120 s and push the job past the cron cap.
+    timeout_s = max(0.0, min(COLLECTORS.get(name, {}).get("timeout_s", 120), _time_left()))
     result = {}
     worker_done = threading.Event()
 
@@ -1317,7 +1587,7 @@ def run_collector(name, fn, *args, **kwargs):
     t = threading.Thread(target=_worker, name=f"collector-{name}", daemon=True)
     t.start()
     if not worker_done.wait(timeout_s):
-        log(f"collector timed out after {timeout_s}s: {name}")
+        log(f"collector timed out after {timeout_s:.0f}s: {name}")
         return None
     if "error" in result:
         log(f"collector failed ({name}): {result['error']}")
@@ -1329,8 +1599,18 @@ def log(msg):
     print(f"[local-biz] {msg}", file=sys.stderr)
 
 
+class SearchResults(list):
+    """Search hits plus `ok`: did the search actually run? An empty list with
+    ok=False is an outage, not "nothing found" (AGENTS.md §1b)."""
+    ok = True
+
+
+def _search_failed(results):
+    return not results and not getattr(results, "ok", False)
+
+
 def searx_search(query, limit=15, retries=1, delay=5):
-    """Query SearXNG with generous delays."""
+    """Query SearXNG with generous delays. Returns SearchResults."""
     params = urllib.parse.urlencode({"q": query, "format": "json", "limit": limit})
     url = f"{SEARXNG}?{params}"
     for attempt in range(retries + 1):
@@ -1342,6 +1622,8 @@ def searx_search(query, limit=15, retries=1, delay=5):
                 suspended = data.get("unresponsive_engines", [])
                 if suspended:
                     log(f"  {len(suspended)} engines suspended")
+                results = SearchResults(results)
+                results.ok = bool(results) or not suspended
                 return results
         except urllib.error.URLError as e:
             log(f"  SearXNG error: {e}")
@@ -1351,7 +1633,9 @@ def searx_search(query, limit=15, retries=1, delay=5):
             log(f"  SearXNG error: {e}")
             if attempt < retries:
                 time.sleep(delay)
-    return []
+    failed = SearchResults()
+    failed.ok = False
+    return failed
 
 
 # ── SGW-925: GOOGLE PLACES IDENTITY ENRICHMENT (DORMANT) ────────────────
@@ -1484,7 +1768,7 @@ def clean_name(title):
                 words = set(part.lower().split())
                 score = sum(1 if w in biz_words else 0 for w in words)
                 # Penalize parts that are just cities or SEO keywords
-                if any(c in part.lower() for c in ["murrieta", "temecula", "wildomar"]):
+                if re.search(rf"\b({_LOCAL_CITY_ALT})\b", part, re.I):
                     score -= 1
                 if any(kw in part.lower() for kw in ["24/7", "emergency", "top ", "best ", "expert"]):
                     score -= 1
@@ -1506,13 +1790,11 @@ def clean_name(title):
                     name = last
                     break
     # Strip city names
-    name = re.sub(r'\s*[-–—,]\s*(Murrieta|Temecula|Wildomar|Menifee|Lake Elsinore),?\s*CA?\s*', ' ', name, flags=re.I)
-    name = re.sub(r'\s+in\s+(Murrieta|Temecula|Wildomar|Menifee|Lake Elsinore).*$', '', name, flags=re.I)
-    name = re.sub(r'\s+(Murrieta|Temecula|Wildomar),?\s*CA\s*\d*', '', name, flags=re.I)
+    name = re.sub(rf'\s*[-–—,]\s*({_LOCAL_CITY_ALT}),?\s*CA\b\s*', ' ', name, flags=re.I)
+    name = re.sub(rf'\s+in\s+({_LOCAL_CITY_ALT})\b.*$', '', name, flags=re.I)
+    name = re.sub(rf'\s+({_LOCAL_CITY_ALT}),?\s*CA\b\s*\d*', '', name, flags=re.I)
     # Strip leading numbers
     name = re.sub(r'^\d+\.?\s+', '', name)
-    # Strip trailing "in City, CA"
-    name = re.sub(r'\s+in\s+(Murrieta|Temecula|Wildomar),?\s*CA?\s*$', '', name, flags=re.I)
     # Strip SEO prefixes
     name = re.sub(r'^(Best|Top|Expert|Professional|Affordable|Premier|Trusted|Local|Cheap|Rated)\s+', '', name, flags=re.I)
     name = re.sub(r'^(24/7|24\s+Hour)\s+', '', name, flags=re.I)
@@ -1684,6 +1966,8 @@ FETCH_BUDGET = 400000        # bytes read per page. Was 150000 — raised by
 MAX_FETCHES = 4              # distinct URL fetches per business (candidates + subpages)
 NEGATIVE_SITE_COOLDOWN_DAYS = 7   # t_f8246d34: cool down blocked/unknown/down site results
 NEGATIVE_SITE_RECHECK_LIMIT = 3   # t_f8246d34: max negative-site re-checks per run (protects the cron cap)
+TEXT_EXTRACT_MAX_CHARS = 8000   # visible text kept per site (~4 KB gzipped+base64, so a
+                             # 900-record cache grows by at most ~4 MB)
 MAX_SUBPAGE_FETCHES = 2      # how many /contact + /about pages to pull in
 # T17: SPA bootstrap markers. A near-empty page carrying one of these is a
 # JS-rendered shell we couldn't read — UNKNOWN, not a thin/dead site.
@@ -1691,6 +1975,46 @@ JS_SHELL_MARKERS = (
     'id="root"', "id='root'", "__next_data__", "data-reactroot", "ng-version",
     'id="__nuxt"', 'id="app"', "data-react-helmet", "data-server-rendered",
 )
+
+
+# Bot/WAF interstitials. Text that only a challenge page carries blocks at once.
+CHALLENGE_MARKERS = (
+    "sgcaptcha", "cf-browser-verification", "cf-challenge", "checking your browser",
+    "just a moment", "attention required", "ddos protection", "access denied",
+    "enable javascript and cookies",
+)
+# These also sit on ordinary pages (a reCAPTCHA on the contact form, a
+# /.well-known/ link), so they only mean "blocked" on a page with nothing on it.
+SHELL_ONLY_MARKERS = ("/.well-known/", "captcha")
+SHELL_MAX_BYTES = 600
+SHELL_MAX_WORDS = 30
+
+
+def _block_rule(html_lower, words):
+    """Name of the rule that says this page is a bot challenge, or ''."""
+    for m in CHALLENGE_MARKERS:
+        if m in html_lower:
+            return f"challenge:{m}"
+    if len(html_lower) < SHELL_MAX_BYTES or words < SHELL_MAX_WORDS:
+        for m in SHELL_ONLY_MARKERS:
+            if m in html_lower:
+                return f"shell:{m}"
+    # A meta-refresh with a near-empty body is an interstitial whoever serves it.
+    if len(html_lower) < SHELL_MAX_BYTES and re.search(r'http-equiv=["\']refresh', html_lower):
+        return "shell:meta-refresh"
+    return ""
+
+
+# Only the homepage HTML is searched for these tools, and a CRM usually leaves no
+# trace there, so the gap says what was observed and is never pitched as a fact.
+TOOL_GAPS = {"no CRM": "no CRM seen on homepage",
+             "no marketing tools": "no marketing tools seen on homepage",
+             "no analytics": "no analytics seen on homepage"}
+
+
+def _pitch_gaps(gaps):
+    """Gaps solid enough to say to a prospect."""
+    return [g for g in gaps or [] if not g.startswith(("no CRM", "no marketing", "runs "))]
 
 
 def _may_assert_gap(truncated, found_markers):
@@ -1751,6 +2075,33 @@ def _detect_markers(html_lower, marker_dict):
     return found
 
 
+_PLATFORM_URL_RE = re.compile(
+    r"(?:https?:)?//((?:[\w-]+\.)*)(" + "|".join(
+        re.escape(d) for ds in FIELD_PLATFORM_MARKERS.values() for d in ds) + r")(?![\w.-])", re.I)
+
+
+def _detect_platforms(pages, own_domain):
+    """Platforms a business visibly runs on (C9), from what its pages load or
+    link to. Scripts and iframes from a vendor count; so does a vendor product
+    URL inside an inline loader script. A plain link counts only when it goes to
+    a booking or customer-portal host, never to the vendor's own website."""
+    owner = {d: name for name, ds in FIELD_PLATFORM_MARKERS.items() for d in ds}
+    found = []
+    for page in pages:
+        for kind, chunks in (("src", page["srcs"]), ("inline", page["scripts"]), ("href", page["hrefs"])):
+            for m in _PLATFORM_URL_RE.finditer("\n".join(chunks).replace("\\/", "/")):
+                sub, domain = m.group(1).lower().rstrip("."), m.group(2).lower()
+                name = owner[domain]
+                if name in found or any(_strip_www(own_domain).endswith(d) for d in FIELD_PLATFORM_MARKERS[name]):
+                    continue
+                if (kind == "src" or domain in PLATFORM_PRODUCT_DOMAINS
+                        or sub not in PLATFORM_MARKETING_SUBDOMAINS
+                        and (kind == "inline" or domain in PLATFORM_TENANT_DOMAINS
+                             or sub in PLATFORM_PORTAL_SUBDOMAINS)):
+                    found.append(name)
+    return found
+
+
 def _extract_emails(html):
     """Phase 3: Extract email addresses from HTML. Looks at mailto: links first, then raw text."""
     emails = []
@@ -1779,8 +2130,11 @@ def parse_jsonld(html):
     """T16: Extract authoritative contact facts from schema.org JSON-LD blocks
     (`<script type="application/ld+json">`). Far more reliable than regex on
     rendered text. Best-effort and never raises — malformed blocks are skipped.
-    Returns {"phones","emails","socials","address","hours"}."""
-    out = {"phones": [], "emails": [], "socials": [], "address": "", "hours": []}
+    Returns {"phones","emails","socials","address","city","state","hours"}. When a
+    page lists several addresses, one inside the service area is preferred."""
+    out = {"phones": [], "emails": [], "socials": [], "address": "", "city": "", "state": "",
+           "hours": []}
+    places = []
     blocks = re.findall(
         r'<script[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
         html, re.I | re.S)
@@ -1824,19 +2178,126 @@ def parse_jsonld(html):
             parts = [p if isinstance(p, str) else
                      str(p.get("value") or p.get("name") or "")
                      if isinstance(p, dict) else "" for p in parts]
-            out["address"] = out["address"] or ", ".join(p for p in parts if p)
+            places.append({"address": ", ".join(p for p in parts if p),
+                           "city": parts[1].strip(), "state": parts[2].strip()})
         elif isinstance(addr, str):
-            out["address"] = out["address"] or addr
+            places.append({"address": addr, "city": "", "state": ""})
         hrs = node.get("openingHours")
         if isinstance(hrs, str):
             out["hours"].append(hrs)
         elif isinstance(hrs, list):
             out["hours"] += [h for h in hrs if isinstance(h, str)]
+    places = [p for p in places if p["address"]]
+    if places:
+        out.update(next((p for p in places if _address_verdict(p) == "local"), places[0]))
     return out
+
+
+class _PageParser(HTMLParser):
+    """One pass over a page: what a visitor can read, and what it embeds."""
+    SKIP = ("script", "style", "template")
+    TEXT_ATTRS = ("alt", "title", "value", "aria-label")
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.text, self.attrs_text, self.skip = [], [], None
+        self.srcs, self.iframes, self.hrefs, self.scripts = [], [], [], []
+        self._inline = False
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip == "template":
+            return
+        a = {k: v for k, v in attrs if v}
+        for k in ("src", "data-src"):
+            if a.get(k) and tag in ("script", "iframe", "embed"):
+                self.srcs.append(a[k])
+                if tag == "iframe":
+                    self.iframes.append(a[k])
+        if tag == "a" and a.get("href"):
+            self.hrefs.append(a["href"])
+        if tag in self.SKIP:
+            self.skip = tag
+            self._inline = tag == "script" and "json" not in a.get("type", "").lower()
+            return
+        if not (tag == "input" and a.get("type", "").lower() == "hidden"):
+            self.attrs_text += [a[k] for k in self.TEXT_ATTRS if a.get(k)]
+        self.text.append(" ")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in ("script", "style"):       # <script/> is not self-closing in HTML
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if tag == self.skip:
+            self.skip = None
+        self.text.append(" ")
+
+    def handle_data(self, data):
+        if self.skip is None:
+            self.text.append(data)
+        elif self.skip == "script" and self._inline:
+            self.scripts.append(data)
+
+
+_QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u00a0": " "})
+
+
+def _parse_page(html):
+    """Parse once per page (~20 ms) and reuse: {"words","text","srcs","iframes",
+    "hrefs","scripts"}. `text` is the readable text followed by the alt/title/
+    value/aria-label text; `words` counts the readable part only."""
+    p = _PageParser()
+    try:
+        p.feed(html or "")
+        p.close()
+    except Exception as ex:  # noqa: BLE001 — a malformed page keeps what was read
+        log(f"  page parse stopped early: {ex}")
+    body = " ".join("".join(p.text).translate(_QUOTES).split())
+    attrs = " | ".join(dict.fromkeys(" ".join(t.translate(_QUOTES).split()) for t in p.attrs_text))
+    return {"words": len(body.split()), "text": f"{body} | {attrs}" if attrs else body,
+            "srcs": p.srcs, "iframes": p.iframes, "hrefs": p.hrefs, "scripts": p.scripts}
+
+
+def _pack_text(text):
+    """Compact copy of what the audit read, so a later question about a lead can
+    be answered from the cache instead of another fetch. See unpack_text()."""
+    raw = text[:TEXT_EXTRACT_MAX_CHARS].encode("utf-8")
+    return base64.b64encode(gzip.compress(raw, 9, mtime=0)).decode("ascii")
+
+
+def unpack_text(packed):
+    return gzip.decompress(base64.b64decode(packed or "")).decode("utf-8") if packed else ""
+
+
+def _embed_hosts(pages, own_domain):
+    """Third-party hosts embedded in iframes (booking widgets, maps, portals)."""
+    hosts = [re.sub(r"^(?:https?:)?//", "", s, flags=re.I).split("/")[0].split("?")[0].lower()
+             for p in pages for s in p["iframes"] if re.match(r"(?:https?:)?//", s, re.I)]
+    return [h for h in dict.fromkeys(hosts) if h and not h.endswith(own_domain)][:12]
+
+
+def _visible_text(html):
+    """What a visitor can read on a page (no script, no style, no markup)."""
+    return _parse_page(html)["text"]
+
+
+def _load_match(name, pattern, text):
+    """First match of a load pattern that is not about software uptime."""
+    for m in re.finditer(pattern, text, re.I):
+        if name == "emergency_hours" and m.group(0).startswith("24"):
+            near = text[max(0, m.start() - LOAD_IGNORE_WINDOW):m.end() + LOAD_IGNORE_WINDOW]
+            if LOAD_IGNORE_NEAR.search(near) and not LOAD_IGNORE_EXCEPT.match(text[m.end():m.end() + 40]):
+                continue
+        return m
+    return None
 
 
 def _load_signals(html_lower, complete, gaps=None, trade=None, html_raw=None):
     """NWP-LEAD-18: observed operational-load signals from a FULLY READ page.
+
+    `html_lower`/`html_raw` are the page's VISIBLE text (_visible_text), so a
+    phrase inside a script or a CSS class can never count as load.
 
     Returns a list of {"name","weight","reason","match"} dicts. Each dict is a
     PRESENT-state observation, not an inference — the pattern matched actual page
@@ -1852,7 +2313,7 @@ def _load_signals(html_lower, complete, gaps=None, trade=None, html_raw=None):
         return []
     found = []
     for _name, (_weight, _pat, _reason) in LOAD_SIGNALS.items():
-        m = re.search(_pat, html_lower, re.I)
+        m = _load_match(_name, _pat, html_lower)
         if m:
             found.append({"name": _name, "weight": _weight, "reason": _reason,
                           "match": m.group(0)[:60]})
@@ -1887,9 +2348,14 @@ def _base_result(status, confidence, gaps):
             "platform": "Unknown" if status != "down" else "N/A",
             "words": 0, "phones": [],
             "has_crm": [], "has_analytics": [], "has_marketing_tools": [],
-            "has_booking_system": [], "emails": [],
+            "has_booking_system": [], "has_platform": [], "emails": [],
             "has_outdated_email": False, "has_fax": False, "socials": [],
+            "block_rule": "", "address": "", "city": "", "state": "",
             "observed_at": datetime.now(timezone.utc).isoformat()}
+
+
+def _blocked_result(rule):
+    return {**_base_result("blocked", "low", ["bot-protected — can't verify"]), "block_rule": rule}
 
 
 def _find_careers_link(html, base_url, base_domain):
@@ -2021,35 +2487,28 @@ def check_website(domain, trade=""):
 
     if page is None:
         if blocked:
-            return _base_result("blocked", "low", ["bot-protected — can't verify"])
+            return _blocked_result("http-403")
         if http_err:
             return _base_result("unknown", "low", [f"HTTP {http_err} — can't verify"])
         return _base_result("unknown", "low", ["unreachable — couldn't connect"])
 
     html = page["html"]
     html_lower = html.lower()
+    home = _parse_page(html)
     # SGW-943: did we read the WHOLE page? If not, a marker we failed to find
     # is UNKNOWN, not ABSENT (AGENTS.md §1b). This is the flag the gap logic
     # uses to decide whether it may claim "no CRM" / "no analytics" at all.
     page_truncated = bool(page.get("truncated"))
 
-    # Bot/WAF interstitials. A sweep hit these live sites at speed and each
-    # answered HTTP 202 with a ~169-byte shell containing only a meta-refresh to
-    # /.well-known/sgcaptcha/ — SiteGround's challenge. The shell is under the
-    # near-empty threshold below, so it was classified "down" and destroyed 14
-    # valid records' scores (Amante 37->3, Elite Tax 39->17). A challenge page
-    # means WE were refused, not that the site is dead: that is UNKNOWN.
-    if any(m in html_lower for m in ("cf-browser-verification", "checking your browser", "cf-challenge")):
-        return _base_result("blocked", "low", ["bot-protected — can't verify"])
-    if any(m in html_lower for m in ("sgcaptcha", "/.well-known/", "captcha",
-                                     "just a moment", "attention required",
-                                     "ddos protection", "access denied",
-                                     "enable javascript and cookies")):
-        return _base_result("blocked", "low", ["bot-protected — can't verify"])
-    # A meta-refresh with a near-empty body is always an interstitial, never a
-    # real page, regardless of which vendor serves it.
-    if len(html_lower) < 600 and re.search(r'http-equiv=["\']refresh', html_lower):
-        return _base_result("blocked", "low", ["bot-protected — can't verify"])
+    # Bot/WAF interstitials: a challenge page means WE were refused, not that the
+    # site is dead — that is UNKNOWN, and the rule that fired is recorded.
+    rule = _block_rule(html_lower, home["words"])
+    if rule == "shell:captcha" and page_truncated:
+        # Heavy site builders (Wix) put >400 KB of head before <body>: the page
+        # is not a challenge, our read just stopped before its text. UNKNOWN.
+        return _base_result("unknown", "low", ["page text starts past the read limit — couldn't read content"])
+    if rule:
+        return _blocked_result(rule)
 
     # Near-empty page we *connected* to = genuinely dead/parked (T14 reserves
     # "down"). SGW: this must NOT fire on a WAF shell — handled above.
@@ -2078,6 +2537,8 @@ def check_website(domain, trade=""):
 
     # ── T15: pull in /contact and /about to fill contact/phone gaps ──
     combined = html
+    pages = [home]           # parsed once each, reused by every text check below
+    scanned = [page["final_url"]]
     sub_links = []
     for href in re.findall(r'href=["\']([^"\']+)["\']', html, re.I):
         if any(k in href.lower() for k in ("contact", "about")):
@@ -2092,16 +2553,18 @@ def check_website(domain, trade=""):
     # carry a lead to the Hot bar. One extra fetch, no search queries, no
     # tokens. Runs INSIDE the existing MAX_FETCHES budget so per-site cost stays
     # bounded on the cron host.
-    careers_html = ""
+    careers = None
     careers_url = ""
     careers_link = _find_careers_link(html, page["final_url"], base)
     if careers_link and fetches < MAX_FETCHES:
         fetches += 1
         car = _fetch_html(careers_link, retries=0)
         if car["ok"]:
-            careers_html = car["html"]
+            careers = _parse_page(car["html"])
+            pages.append(careers)
             careers_url = car.get("final_url") or careers_link
-            combined += "\n" + careers_html
+            scanned.append(careers_url)
+            combined += "\n" + car["html"]
 
     for link in sub_links:
         if fetches >= MAX_FETCHES:
@@ -2109,8 +2572,11 @@ def check_website(domain, trade=""):
         fetches += 1
         sub = _fetch_html(link, retries=0)
         if sub["ok"]:
+            pages.append(_parse_page(sub["html"]))
+            scanned.append(sub.get("final_url") or link)
             combined += "\n" + sub["html"]
     combined_lower = combined.lower()
+    visible = " | ".join(p["text"] for p in pages)
 
     # ── T16: schema.org JSON-LD is authoritative — merge its contact facts ──
     jl = parse_jsonld(combined)
@@ -2126,6 +2592,8 @@ def check_website(domain, trade=""):
         if "@" in e and len(e) < 80 and e not in emails:
             emails.append(e)
     has_fax = bool(re.search(r'fax[\s:.]*[\(\d]{1,2}[\d\s\-\.\/\(\)]{10,}', combined_lower))
+
+    platforms = _detect_platforms(pages, base)
 
     has_viewport = "viewport" in html_lower
     has_tel = "tel:" in combined_lower
@@ -2147,11 +2615,11 @@ def check_website(domain, trade=""):
     if not has_contact and not page_truncated: gaps.append("no contact page")
     if not has_viewport: gaps.append("not mobile-responsive")
     if _may_assert_gap(page_truncated, crm_tools):
-        gaps.append("no CRM")
+        gaps.append(f"runs {', '.join(platforms)}" if platforms else TOOL_GAPS["no CRM"])
     if _may_assert_gap(page_truncated, marketing_tools):
-        gaps.append("no marketing tools")
+        gaps.append(TOOL_GAPS["no marketing tools"])
     if _may_assert_gap(page_truncated, analytics_tools):
-        gaps.append("no analytics")
+        gaps.append(TOOL_GAPS["no analytics"])
 
     if words < 200:
         gaps.append(f"thin content ({words}w)")
@@ -2180,10 +2648,9 @@ def check_website(domain, trade=""):
     # assert when the page was actually read — a fetch failure yields no claim
     # (AGENTS.md 1b).
     own_site_hiring = None
-    if careers_html:
-        car_lower = careers_html.lower()
-        roles = [r_ for r_ in AUTOMATABLE_ROLES if r_ in car_lower]
-        verbs = [v for v in HIRING_VERBS if v in car_lower]
+    if careers:
+        roles = _phrase_hits(AUTOMATABLE_ROLE_RE, careers["text"])
+        verbs = _phrase_hits(HIRING_VERB_RE, careers["text"])
         if roles and verbs:
             own_site_hiring = {
                 "title": "Careers page (own site)",
@@ -2195,11 +2662,11 @@ def check_website(domain, trade=""):
 
     # NWP-LEAD-18: observed operational load. `complete` = the read was not
     # truncated, so the page can actually be observed (AGENTS.md §1b). Scanned
-    # over the COMBINED html (homepage + contact/about + careers) so an
+    # over the VISIBLE text of every page read (homepage + contact/about + careers) so an
     # after-hours line advertised on the contact page still counts.
     # gaps must be computed first so the booking-gap load signal can see them
-    load = _load_signals(combined_lower, complete=not page_truncated,
-                         gaps=gaps, trade=trade, html_raw=combined)
+    load = _load_signals(visible.lower(), complete=not page_truncated,
+                         gaps=gaps, trade=trade, html_raw=visible)
 
     return {"status": "up", "confidence": "high",
             "website_score": website_score, "automation_gaps": gaps,
@@ -2209,10 +2676,35 @@ def check_website(domain, trade=""):
             "platform": platform, "words": words, "phones": page_phones,
             "has_crm": crm_tools, "has_analytics": analytics_tools,
             "has_marketing_tools": marketing_tools,
-            "has_booking_system": booking_tools, "emails": emails[:5],
+            "has_booking_system": booking_tools, "has_platform": platforms, "emails": emails[:5],
             "has_outdated_email": has_outdated_email, "has_fax": has_fax,
             "socials": socials[:6],
+            "block_rule": "",
+            # provenance: what this read was based on
+            "pages_scanned": scanned, "page_truncated": page_truncated,
+            "iframes": _embed_hosts(pages, base), "text_gz": _pack_text(visible),
+            "address": jl["address"][:160], "city": jl["city"][:60], "state": jl["state"][:20],
             "observed_at": datetime.now(timezone.utc).isoformat()}
+
+
+def _check_is_fresh(biz, kind):
+    """Was this signal ('hiring' | 'review') checked within SIGNAL_RECHECK_DAYS?
+    The one freshness rule: a check with no usable timestamp is stale."""
+    if not biz.get(f"{kind}_checked"):
+        return False
+    try:
+        at = datetime.fromisoformat(biz.get(f"{kind}_checked_at") or "")
+    except (TypeError, ValueError):
+        return False
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - at).days <= SIGNAL_RECHECK_DAYS
+
+
+def _note_search_failure(biz):
+    """The search did not run: keep what we had, leave the check due (C7)."""
+    biz["search_failed_at"] = datetime.now(timezone.utc).isoformat()
+    return None
 
 
 def search_hiring_signals(biz_name, cache_key, cache):
@@ -2224,18 +2716,7 @@ def search_hiring_signals(biz_name, cache_key, cache):
     if not biz_name or len(biz_name) < 3:
         return False
     cached = cache.get("businesses", {}).get(cache_key, {})
-    # SGW-939: freshness — a check older than SIGNAL_RECHECK_DAYS is re-run
-    # (job postings rot; a stale "not hiring" from months ago is not current).
-    _checked_at = cached.get("hiring_checked_at")
-    if cached.get("hiring_checked") and _checked_at:
-        try:
-            _age = (datetime.now(timezone.utc) - datetime.fromisoformat(_checked_at)).days
-        except ValueError:
-            _age = 0
-        if _age <= SIGNAL_RECHECK_DAYS:
-            return bool(cached.get("hiring_signals", []))
-    elif cached.get("hiring_checked"):
-        # legacy entry without timestamp — treat as fresh (matches old behavior)
+    if _check_is_fresh(cached, "hiring"):
         return bool(cached.get("hiring_signals", []))
 
     biz_name_lower = biz_name.lower()
@@ -2250,6 +2731,10 @@ def search_hiring_signals(biz_name, cache_key, cache):
 
     for q in [f"{biz_name} hiring", f"{biz_name} jobs"]:
         results = searx_search(q, limit=6, delay=6)
+        if _search_failed(results):
+            if hiring_results:
+                break           # the first query did find something: keep it
+            return _note_search_failure(cached)
         for r in results:
             title = (r.get("title", "") or "").lower()
             snippet = (r.get("content", "") or "").lower()
@@ -2257,13 +2742,14 @@ def search_hiring_signals(biz_name, cache_key, cache):
             combined = title + " " + snippet
 
             # T6: require a real hiring verb, not just the echoed query keyword
-            has_verb = any(v in combined for v in HIRING_VERBS)
+            has_verb = bool(HIRING_VERB_RE.search(combined))
             # T6: require biz name in title or URL to avoid unrelated aggregator pages
             name_present = any(w in title or w in url for w in name_words) if name_words else (biz_name_lower[:6] in title or biz_name_lower[:6] in url)
             if not (has_verb and name_present):
                 continue
-            # SGW-864/865: skip sources about far-away cities (ZipRecruiter noise)
-            if _mentions_out_of_area(title + " " + snippet):
+            # C4: a posting about a namesake elsewhere is not evidence
+            match = _entity_match(cached, r)
+            if match == "reject":
                 continue
             # SGW-865: stale postings (2024 'Bookkeeper wanted') are not
             # evidence of hiring now. Only recent/undated signals count.
@@ -2273,12 +2759,15 @@ def search_hiring_signals(biz_name, cache_key, cache):
 
             hiring_found = True
             # T6: flag automatable role if mentioned
-            if any(role in combined for role in AUTOMATABLE_ROLES):
+            roles = _phrase_hits(AUTOMATABLE_ROLE_RE, combined)
+            if roles and match == "strong":
                 role_match = True
             hiring_results.append({
                 "title": r.get("title", "")[:70],
-                "snippet": (r.get("content", "") or "")[:120],
+                "snippet": (r.get("content", "") or "")[:400],
                 "url": r.get("url", ""),
+                "roles": roles[:6],
+                "entity_match": match,
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "recency": recency,
                 # SGW-942 B2: pass the record's own domains so an unrecognised
@@ -2295,6 +2784,7 @@ def search_hiring_signals(biz_name, cache_key, cache):
         time.sleep(6)
 
     biz_entry = cache.setdefault("businesses", {}).setdefault(cache_key, {})
+    hiring_results.sort(key=lambda h: h["entity_match"] != "strong")    # keep the best under the cap
     biz_entry["hiring_signals"] = hiring_results[:5]
     biz_entry["hiring_checked"] = True
     biz_entry["hiring_checked_at"] = datetime.now(timezone.utc).isoformat()  # SGW-939 freshness
@@ -2311,21 +2801,13 @@ def search_review_signals(biz_name, cache_key, cache):
         return False
     # Check cache first — don't re-search within the freshness window
     cached = cache.get("businesses", {}).get(cache_key, {})
-    # SGW-939: freshness — a check older than SIGNAL_RECHECK_DAYS is re-run
-    _checked_at = cached.get("review_checked_at")
-    if cached.get("review_checked") and _checked_at:
-        try:
-            _age = (datetime.now(timezone.utc) - datetime.fromisoformat(_checked_at)).days
-        except ValueError:
-            _age = 0
-        if _age <= SIGNAL_RECHECK_DAYS:
-            return bool(cached.get("review_signals", []))
-    elif cached.get("review_checked"):
-        # legacy entry without timestamp — treat as fresh (matches old behavior)
+    if _check_is_fresh(cached, "review"):
         return bool(cached.get("review_signals", []))
-    
+
     review_results = []
     results = searx_search(f"{biz_name} reviews", limit=8, delay=6)
+    if _search_failed(results):
+        return _note_search_failure(cached)
     name_words = _distinctive_name_tokens(biz_name)
     for r in results:
         title = (r.get("title", "") or "").lower()
@@ -2336,8 +2818,9 @@ def search_review_signals(biz_name, cache_key, cache):
         # token. Kills cross-firm contamination from same-name companies.
         if name_words and not any(w in title or w in (r.get("url", "") or "").lower() for w in name_words):
             continue
-        # SGW-864/865: skip reviews about far-away cities (Yelp NYC noise)
-        if _mentions_out_of_area(combined):
+        # C4: a review of a namesake elsewhere is not evidence
+        match = _entity_match(cached, r)
+        if match == "reject":
             continue
         # SGW-949 part A: complaint detection now uses phrase + proximity rules
         # instead of bare substring tokens. See _review_complaint_hits().
@@ -2365,6 +2848,7 @@ def search_review_signals(biz_name, cache_key, cache):
                 "snippet": (r.get("content", "") or "")[:400],
                 "url": r.get("url", ""),
                 "complaints": complaints,
+                "entity_match": match,
                 "is_review_like": bool(review_like),
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 # SGW-942 B2: same provenance rule as hiring signals — an
@@ -2379,26 +2863,28 @@ def search_review_signals(biz_name, cache_key, cache):
         cache["businesses"][cache_key] = {}
     # SGW-949 part A: `review_negative` is now DERIVED from the stored list that
     # corroborated() reads, so no record can ever be flagged and uncountable.
-    # If corroborated() says a complaint exists, the flag says so too.
+    # If corroborated() says a complaint exists, the flag says so too. Since C4
+    # both count only rows that are really about this business.
     #
     # The [:5] cap must not be able to sever the link again: keep every
     # complaint-bearing result, and fill the remaining slots with review-looking
     # context. Otherwise a complaint ranked 6th+ would set the flag and be
     # discarded by the slice — the exact defect this card exists to fix.
-    _complaint_rows = [r for r in review_results if r.get("complaints")]
+    _complaints = [r for r in review_results if r.get("complaints")]
     _context_rows = [r for r in review_results if not r.get("complaints")]
-    _stored = _complaint_rows + _context_rows[:max(0, 5 - len(_complaint_rows))]
+    _stored = _complaints + _context_rows[:max(0, 5 - len(_complaints))]
     cache["businesses"][cache_key]["review_signals"] = _stored
-    cache["businesses"][cache_key]["review_negative"] = bool(_complaint_rows)
+    negative = bool(_complaint_rows(cache["businesses"][cache_key]))
+    cache["businesses"][cache_key]["review_negative"] = negative
     cache["businesses"][cache_key]["review_checked"] = True
     cache["businesses"][cache_key]["review_checked_at"] = datetime.now(timezone.utc).isoformat()  # SGW-939 freshness
-    return bool(_complaint_rows)
+    return negative
 
 
-def corroborated(review_signals):
-    """T18: PRD §2b rule 7 — soft signal counts only when seen in ≥2 independent
-    sources or from a structured source. Tier-1 job postings are exempt (caller decides)."""
-    return sum(1 for r in review_signals if r.get("complaints")) >= 2
+def corroborated(complaint_rows):
+    """T18: PRD §2b rule 7 — a soft signal counts only when seen in ≥2 places.
+    Pass _complaint_rows(biz): rows about a namesake corroborate nothing."""
+    return sum(1 for r in complaint_rows if r.get("complaints")) >= 2
 
 
 def qualify_lead(biz, sq):
@@ -2491,11 +2977,12 @@ def qualify_lead(biz, sq):
     # ── NAMED PAIN (external signal — exempt from verified gate) ──
     # T18: require corroboration — complaint in ≥2 independent review results (PRD §2b rule 7)
     np_score = 0
-    review_signals = biz.get("review_signals", [])
-    if biz.get("review_negative") and corroborated(review_signals):
+    complaints = _complaint_rows(biz)
+    named_pain = corroborated(complaints)
+    if named_pain:
         np_score += NP["review_complaint"]
         reasons.append(f"customers report slow/no response — our exact pitch (+{NP['review_complaint']})")
-    elif biz.get("review_negative"):
+    elif complaints:
         reasons.append("single complaint mention — needs corroboration to score")
     breakdown["named_pain"] = min(np_score, NP["max"])
 
@@ -2504,17 +2991,18 @@ def qualify_lead(biz, sq):
     # business's OWN site is hard proof; an aggregator echo (ZipRecruiter etc.)
     # is weak and gets halved so it can't fake a retainer budget.
     gb = 0
-    hiring_role_match = biz.get("hiring_role_match", False)
-    hiring_signals = biz.get("hiring_signals", [])
-    # NWP-LEAD-15/18: a role posting found on the prospect's OWN careers page
-    # (check_website) is first-party hard evidence and is preferred over the
-    # search-derived signals, which are mostly job-board echoes. Promote it into
-    # the same shape the weighting below already understands.
-    own_careers = sq.get("own_site_hiring") or None
-    if own_careers:
-        hiring_role_match = hiring_role_match or True
-        hiring_signals = list(hiring_signals) + [own_careers]
+    # Only postings that are really this business's count (see _entity_match).
+    hiring_signals, hiring_role_match = _hiring_facts({**biz, "site_quality": sq})
     strong_hiring = any(s.get("source_kind") == "own_site" for s in hiring_signals) if hiring_signals else False
+    # Trade prior: operational complexity proxy — only when we read the site (T13).
+    # It is a floor: weak hiring evidence must never leave a business below what
+    # its trade alone would have earned (39-point leads were stuck there).
+    trade_prior, prior_reason = 0, ""
+    if verified and trade in ADMIN_TRADES:
+        trade_prior, prior_reason = GB["trade_admin"], "admin/ops trade"
+    elif verified and trade in SCORING["appointment_trades"]:
+        trade_prior, prior_reason = GB["trade_appt"], "appointment trade"
+    prior_reason += f" — budget proxy (+{trade_prior})"
     if hiring_role_match:
         if strong_hiring:
             gb += GB["automatable_role"]
@@ -2529,14 +3017,13 @@ def qualify_lead(biz, sq):
         else:
             gb += GB["generic_hiring_weak"]
             reasons.append(f"generic hiring signal — no own-site proof (+{GB['generic_hiring_weak']})")
+        if gb < trade_prior:
+            gb = trade_prior
+            reasons[-1] = f"generic hiring signal, scored as {prior_reason}"
     elif verified:
-        # Trade prior: operational complexity proxy — only when we read the site (T13)
-        if trade in ADMIN_TRADES:
-            gb += GB["trade_admin"]
-            reasons.append(f"admin/ops trade — budget proxy (+{GB['trade_admin']})")
-        elif trade in SCORING["appointment_trades"]:
-            gb += GB["trade_appt"]
-            reasons.append(f"appointment trade — budget proxy (+{GB['trade_appt']})")
+        if trade_prior:
+            gb += trade_prior
+            reasons.append(prior_reason)
         # NWP-LEAD-18: observed multi-site / multi-line scale is budget evidence
         # for trades with no prior at all (construction). Tier-1 of the ICP per
         # AGENTS.md §2. Deliberately in the `elif` chain: a business WITH hiring
@@ -2554,14 +3041,13 @@ def qualify_lead(biz, sq):
     # LOAD in repetitive_work (see below), where it cannot be erased.
     breakdown["growth_budget"] = min(gb, GB["max"])
 
-    # ── DIGITAL FOOTING (T2: down/blocked capped low; verified earns full range) ──
+    # ── DIGITAL FOOTING (only a site we actually read can earn anything here) ──
     df = 0
-    if status == "down":
-        df += DF["site_down"]
-        reasons.append(f"site appears down (+{DF['site_down']})")
-    elif status == "blocked":
-        df += DF["site_blocked"]
-        reasons.append(f"site bot-protected (+{DF['site_blocked']})")
+    # C5: a down or blocked site earns nothing. We could not observe it, and
+    # AGENTS.md §1b scores UNKNOWN at zero.
+    if status in ("down", "blocked"):
+        reasons.append("site appears down — not scored" if status == "down"
+                       else "site bot-protected — not scored")
     elif verified:
         ws = sq.get("website_score", -1)
         if ws <= 1:
@@ -2584,6 +3070,13 @@ def qualify_lead(biz, sq):
     if not verified and status not in ("down", "blocked"):
         reasons.append("site unverified — scored on external signals only")
 
+    unconfirmed = [r for k in ("hiring_signals", "review_signals") for r in biz.get(k) or []
+                   if isinstance(r, dict) and (k == "hiring_signals" or r.get("complaints"))
+                   and (r.get("entity_match") or _entity_match(biz, r)) == "weak"]
+    if unconfirmed:
+        reasons.append(f"{len(unconfirmed)} search mention(s) of hiring/complaints not confirmed "
+                       "as this business — not scored")
+
     # ── TOTAL ──
     total = (breakdown["repetitive_work"] + breakdown["named_pain"] +
              breakdown["growth_budget"] + breakdown["digital_footing"])
@@ -2598,7 +3091,7 @@ def qualify_lead(biz, sq):
     #   capacity    — ability/willingness to pay (hiring, size, budget proxy) (0-10)
     #   actionability — can we reach them + evidence confidence (0-10)
     pain_dim = min(10, breakdown["named_pain"] // 2)
-    if pain_dim == 0 and biz.get("review_negative"):
+    if pain_dim == 0 and complaints:
         pain_dim = 2  # uncorroborated complaint = weak signal, not zero
     fit_dim = 0
     if verified:
@@ -2625,7 +3118,7 @@ def qualify_lead(biz, sq):
         action_dim += 5
     if verified:
         action_dim += 3
-    if any(biz.get(k) for k in ("review_negative", "hiring_role_match", "hiring_signals")):
+    if complaints or hiring_signals:
         action_dim += 2
     dimensions = {
         "fit": fit_dim,
@@ -2644,7 +3137,7 @@ def qualify_lead(biz, sq):
     # (the load came from the page) AND enough of it to be meaningful.
     _observed_load = verified and breakdown["repetitive_work"] >= LOAD_HOT_MIN
     hot_qualifier = (
-        (biz.get("review_negative") and corroborated(review_signals))
+        named_pain
         or hiring_role_match
         or (trade in ADMIN_TRADES and verified)
         or _observed_load
@@ -2662,7 +3155,7 @@ def qualify_lead(biz, sq):
 
     # Unverified: site unreadable + no external signals + not contactable → quarantine
     if (status in ("down", "blocked", "unknown")
-            and not biz.get("review_negative")
+            and not complaints
             and not hiring_signals
             and not contactable):
         tier = "Unverified"
@@ -2685,8 +3178,8 @@ def qualify_lead(biz, sq):
         "site_stale": bool(site_age_days is not None and site_age_days > 21),
         "signals": {
             "hiring": len(hiring_signals),
-            "reviews": len(review_signals),
-            "review_complaints_corroborated": bool(biz.get("review_negative") and corroborated(review_signals)),
+            "reviews": len(_strong_rows(biz, "review_signals")),
+            "review_complaints_corroborated": named_pain,
         },
         "confidence": ("high" if verified else
                        "low" if status in ("down", "blocked", "unknown") else "medium"),
@@ -2787,8 +3280,8 @@ def _ai_review_prompt(biz):
     implementation tool is chosen AFTER diagnosis, never AI-first."""
     sq = biz.get("site_quality") or {}
     ls = biz.get("lead_score") or {}
-    hs = biz.get("hiring_signals") or []
-    rs = biz.get("review_signals") or []
+    hs = _strong_rows(biz, "hiring_signals")
+    rs = _strong_rows(biz, "review_signals")
     evidence_lines = [
         f"- name: {biz.get('name', '')}",
         f"- trade: {biz.get('trade', '')}",
@@ -3073,7 +3566,7 @@ def _test_qualify_lead():
     # T4: high score but no contact → Cold
     r4 = qualify_lead({"trade": "Accounting", "phones": [], "own_domains": ["a.com"],
                         "review_negative": True, "hiring_role_match": True,
-                        "hiring_signals": [{"title": "x"}]},
+                        "hiring_signals": [{"title": "Receptionist", "entity_match": "strong"}]},
                        {"status": "up", "confidence": "high", "website_score": 1,
                         "automation_gaps": [], "emails": []})
     assert r4["tier"] == "Cold", f"T4 fail: no-contact high-score → {r4['tier']}"
@@ -3090,8 +3583,8 @@ def _test_qualify_lead():
     r6 = qualify_lead({"trade": "Accounting", "phones": ["(951) 555-0001"],
                         "own_domains": ["c.com"], "review_negative": True,
                         "review_signals": [
-                            {"complaints": ["slow"], "title": "r1"},
-                            {"complaints": ["no response"], "title": "r2"},
+                            {"complaints": ["slow"], "title": "r1", "entity_match": "strong"},
+                            {"complaints": ["no response"], "title": "r2", "entity_match": "strong"},
                         ],
                         "hiring_signals": [], "hiring_role_match": False},
                        {"status": "up", "confidence": "high", "website_score": 2,
@@ -3101,7 +3594,7 @@ def _test_qualify_lead():
     # T18: single complaint (no corroboration) does NOT earn named_pain points
     r7 = qualify_lead({"trade": "Accounting", "phones": ["(951) 555-0001"],
                         "own_domains": ["d.com"], "review_negative": True,
-                        "review_signals": [{"complaints": ["slow"], "title": "r1"}],
+                        "review_signals": [{"complaints": ["slow"], "title": "r1", "entity_match": "strong"}],
                         "hiring_signals": [], "hiring_role_match": False},
                        {"status": "up", "confidence": "high", "website_score": 2,
                         "automation_gaps": [], "emails": []})
@@ -3150,12 +3643,12 @@ def _test_qualify_lead():
     # SGW-866: weak (aggregator-echo) hiring scores less than own-site hiring
     r9a = qualify_lead({"trade": "Accounting", "phones": ["(951) 555-0001"],
                          "own_domains": ["f.com"], "hiring_role_match": True,
-                         "hiring_signals": [{"source_kind": "own_site", "title": "x"}],
+                         "hiring_signals": [{"source_kind": "own_site", "title": "Receptionist", "entity_match": "strong"}],
                          "review_negative": False, "review_signals": []},
                         {"status": "up", "confidence": "high", "website_score": 3, "automation_gaps": [], "emails": []})
     r9b = qualify_lead({"trade": "Accounting", "phones": ["(951) 555-0001"],
                          "own_domains": ["g.com"], "hiring_role_match": True,
-                         "hiring_signals": [{"source_kind": "job_board", "title": "x"}],
+                         "hiring_signals": [{"source_kind": "job_board", "title": "Receptionist", "entity_match": "strong"}],
                          "review_negative": False, "review_signals": []},
                         {"status": "up", "confidence": "high", "website_score": 3, "automation_gaps": [], "emails": []})
     assert r9a["breakdown"]["growth_budget"] > r9b["breakdown"]["growth_budget"], \
@@ -3384,8 +3877,7 @@ def _test_qualify_lead():
     # the cron host. Adding verticals must add RUNS, not per-run volume. E was
     # the pre-existing ceiling at 8; G and H first came in at 13 queries each and
     # this assertion is why that got caught.
-    _budget = max(sum(len(v) for k, v in g.items() if not k.startswith("_"))
-                  for g in TRADE_GROUPS[:6])
+    _budget = TRADE_GROUP_MAX_QUERIES
     for _i, _g in enumerate(TRADE_GROUPS):
         _n = sum(len(v) for k, v in _g.items() if not k.startswith("_"))
         assert _n <= _budget, \
@@ -3481,7 +3973,8 @@ def _test_qualify_lead():
         assert "\x08" not in _t[1], f"NWP-LEAD-18 fail: {_n} pattern has a literal backspace"
         re.compile(_t[1])
 
-    p = pitch_for({"trade": "Accounting", "review_negative": True})
+    p = pitch_for({"trade": "Accounting", "review_signals": [
+        {"complaints": ["no response"], "entity_match": "strong"}] * 2})
     assert "miss" in p, f"research fail: pitch not outcome-first ({p})"
     p2 = pitch_for({"trade": "Law Office"})
     assert "billable" in p2, f"research fail: admin pitch not outcome-first ({p2})"
@@ -3583,7 +4076,7 @@ def _test_qualify_lead():
     _prios = [(c[2], c[0]) for c in _cands2]
     assert _prios == [("never", 0), ("partial", 1), ("stale", 2)], f"939 fail: sweep tiers ({_prios})"
     # coverage math
-    _cov = generate_coverage_report(_sweep_cache, out_path="/tmp/sgw939-cov-test.json")
+    _cov = generate_coverage_report(_sweep_cache)
     assert _cov["eligible"] == 4, f"939 fail: eligible count {_cov['eligible']}"
     assert _cov["fresh_both"] == 1, f"939 fail: fresh_both {_cov['fresh_both']}"
     assert _cov["fresh_both_percent"] == 25, f"939 fail: pct {_cov['fresh_both_percent']}"
@@ -3603,7 +4096,7 @@ def _test_qualify_lead():
         "site_quality": {"status": "up", "confidence": "high", "website_score": 3},
         "lead_score": {"score": 50, "tier": "Warm"},
         "eligibility_state": "rejected", "eligibility_reason": "government/public entity"}
-    _cov2 = generate_coverage_report(_sweep_cache, out_path="/tmp/sgw939-cov-test2.json")
+    _cov2 = generate_coverage_report(_sweep_cache)
     assert _cov2["eligible"] == 4, f"939/QC fail: rejected in denominator ({_cov2['eligible']})"
     _cands3 = signal_sweep_candidates(_sweep_cache)
     assert "rejected1" not in [c[2] for c in _cands3], "939/QC fail: rejected record swept"
@@ -4056,131 +4549,747 @@ def _test_qualify_lead():
     assert json.dumps(_big, sort_keys=True) == _big_snapshot, \
         "926 fail: generate_weekly_brief mutated the cache"
 
+    _test_qc_fixes()
     print("qualify_lead self-check: all assertions passed")
 
 
-def load_cache():
-    """T8: Tier-aware TTL — Hot/Warm kept 30 days, Cold/Unverified 7 days.
-    Also prunes signals and fb_groups older than 14 days."""
-    if CACHE_FILE.exists():
-        try:
-            with open(CACHE_FILE, encoding="utf-8") as f:
-                cache = json.load(f)
-            now_iso = datetime.now(timezone.utc)
-            cutoff_hot  = (now_iso - timedelta(days=30)).isoformat()
-            cutoff_cold = (now_iso - timedelta(days=7)).isoformat()
-            cutoff_sig  = (now_iso - timedelta(days=14)).isoformat()
+def _scratch_files():
+    """Context manager: point every file this script writes at a temp dir."""
+    import contextlib
+    import tempfile
 
-            def _keep(v):
-                tier = v.get("lead_score", {}).get("tier", "Cold")
-                cutoff = cutoff_hot if tier in ("Hot", "Warm") else cutoff_cold
-                return v.get("last_seen", "") > cutoff
+    @contextlib.contextmanager
+    def _cm():
+        saved = {k: globals()[k] for k in ("CACHE_FILE", "REPORT_DIR", "_DEADLINE")}
+        with tempfile.TemporaryDirectory() as td:
+            globals().update(CACHE_FILE=Path(td) / "cache.json",
+                             REPORT_DIR=Path(td) / "reports", _DEADLINE=None)
+            try:
+                yield Path(td)
+            finally:
+                globals().update(saved)
+    return _cm()
 
-            # SGW-942: NEVER let a data-quality pass destroy a lead. If a
-            # record was demoted to Cold by our own repair logic rather than
-            # by new evidence, keep it — the 7-day Cold cutoff would otherwise
-            # delete it (this is exactly how Superior Virtual Bookkeeping was
-            # lost: a phone-purge dropped its score, flipped it Cold, and the
-            # sweep then removed it). Any record carrying a repair marker is
-            # exempt from retention pruning.
-            _REPAIR_MARKERS = ("phones_superseded", "phones_dropped_shared",
-                               "contact_reverified_at", "restored_from",
-                               "_retired", "merged_from", "directory_record")
-            def _protected(v):
-                return any(k in v for k in _REPAIR_MARKERS)
 
-            cache["businesses"] = {
-                k: v for k, v in cache.get("businesses", {}).items()
-                if _keep(v) or _protected(v)
-            }
-            # SGW-864: sweep — any cached record that is now identifiable as a
-            # directory/SEO listing gets demoted to Cold + zeroed signals so it
-            # stops polluting the top of the report until re-crawled properly.
-            for biz in cache["businesses"].values():
-                url = biz.get("url", "") or (biz.get("own_domains") or [""])[0]
-                if (_is_directory_record(url, biz.get("name", ""))
-                        or _mentions_out_of_area(biz.get("name", "") + " " + url)):
-                    biz["directory_record"] = True
-                    for k in ("hiring_signals", "review_signals", "hiring_role_match", "review_negative"):
-                        biz.pop(k, None)
-                    sq = biz.get("site_quality")
-                    if sq:
-                        sq["status"] = "unknown"
-                        sq["confidence"] = "low"
-                    biz["lead_score"] = {"score": 0, "tier": "Cold",
-                                         "breakdown": {}, "reasons": ["directory/SEO listing — not a real business"]}
-                    continue
-                # SGW-864 round 2: generic SEO names on real own-sites get the
-                # domain brand instead of junk ("Contact Us" → "Khan Attorneys").
-                if _is_generic_name(biz.get("name", "")) and biz.get("own_domains"):
-                    brand = _domain_brand_name(biz["own_domains"][0])
-                    if brand:
-                        biz["name"] = brand
-            # SGW-938 B1: purge cached phone evidence that fails the canonical
-            # NANP validator — contaminated tel:/JSON-LD values ingested before
-            # the validator fix must not keep inflating contactability.
-            # Also scrub the same garbage from site_quality.phones (the other
-            # place phones are stored).
-            for biz in cache["businesses"].values():
-                cleaned = [p for p in (biz.get("phones") or []) if _normalize_phone(p)]
-                if len(cleaned) != len(biz.get("phones") or []):
-                    biz["phones"] = cleaned
-                sq = biz.get("site_quality")
-                if sq and sq.get("phones"):
-                    cleaned_sq = [p for p in sq["phones"] if _normalize_phone(p)]
-                    if len(cleaned_sq) != len(sq["phones"]):
-                        sq["phones"] = cleaned_sq
-            # SGW-942 B1b (revised 2026-09-11): the first cut of this rule was
-            # WRONG — it deleted any number appearing on >1 record, which
-            # stripped genuinely-published numbers (Superior Virtual's real
-            # (951) 440-3498 was published in its own site footer and on a
-            # JSON-LD telephone field). A shared number means two records may
-            # be the SAME business; it does not mean the number is fake.
-            # Correct handling: when records share a number, MERGE the
-            # duplicates into the richest record and retire the others.
-            # Never delete the number itself.
-            merged = merge_duplicate_records(cache)
-            if merged:
-                log(f"duplicate records merged: {merged}")
-            # SGW-942 B2: re-stamp hiring/review signal provenance. Cached
-            # signals written before the classifier fix carry own_site for
-            # aggregator hosts; re-classify so scoring stops crediting them.
-            for biz in cache["businesses"].values():
-                ods = biz.get("own_domains") or []
-                for key in ("hiring_signals", "review_signals"):
-                    for sig in (biz.get(key) or []):
-                        if not isinstance(sig, dict):
-                            continue
-                        sig["source_kind"] = _evidence_source_kind(sig.get("url", ""), ods)
-                if biz.get("hiring_signals") or biz.get("review_signals"):
-                    # score depends on source_kind — recompute on next qualify
-                    if isinstance(biz.get("lead_score"), dict):
-                        biz["lead_score"] = qualify_lead(biz, biz.get("site_quality"))
-            # SGW-941: eligibility gate — after identity re-key + phone purge so
-            # the gate sees resolved names and clean contact paths. Government,
-            # locator/job subdomains, national-enterprise branches, and
-            # directory/SEO listings are rejected (Cold, zeroed score, evidence
-            # preserved); unverifiable records route to research (Cold). The
-            # gate re-runs on every load so newly-ingested junk is caught even
-            # if it slipped the crawl-time check.
-            _elig_counts = apply_eligibility_sweep(cache)
-            log(f"eligibility sweep: {_elig_counts}")
-            # Prune stale signals/fb_groups (no date field → keep to be safe)
-            cache["signals"] = [s for s in cache.get("signals", []) if s.get("date", "z") > cutoff_sig]
-            cache["fb_groups"] = [g for g in cache.get("fb_groups", []) if g.get("date", "z") > cutoff_sig]
-            return cache
-        except (json.JSONDecodeError, KeyError):
+def _test_qc_fixes():
+    """Regression fixtures for the 2026-12-21 QC audit. Offline: no network, no
+    live files. One function per change so a failure names what broke."""
+    _test_c1_retention_and_cache_safety()
+    _test_c2_block_rules()
+    _test_c3_visible_text()
+    _test_c10_service_area()
+    _test_c4_entity_resolution()
+    _test_c5_scoring_floor()
+    _test_c9_platforms()
+    _test_c6_unfreeze()
+    _test_c7_search_outage_and_freshness()
+    _test_c8_provenance_and_repair_modes()
+
+
+def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", truncated=False, **subpages):
+    """check_website() with the network replaced by {path: html} pages."""
+    import unittest.mock as mock
+
+    def fetch(url, timeout=0, retries=0):
+        path = urllib.parse.urlsplit(url).path.strip("/")
+        html = subpages.get(path) if path else home
+        if html is None:
+            return {"ok": False, "reason": "http", "code": 404}
+        return {"ok": True, "html": html, "final_url": f"https://{host}/{path}", "truncated": truncated}
+    with mock.patch.dict(globals(), {"_fetch_html": fetch}):
+        return check_website(host, trade)
+
+
+_FILLER = "<p>" + "We repair pipes and drains for homes in the valley. " * 30 + "</p>"
+
+
+def _test_c2_block_rules():
+    def got(html):
+        sq = _read_fake_site(html)
+        return sq["status"], sq["block_rule"]
+    recaptcha = '<script src="https://www.google.com/recaptcha/api.js"></script><div class="g-recaptcha"></div>'
+    assert got(_FILLER + recaptcha) == ("up", ""), "C2 fail: a contact-form reCAPTCHA blocked a real page"
+    assert got(_FILLER + '<a href="/.well-known/security.txt">x</a>') == ("up", "")
+    shell = ('<html><head><link rel="icon" href="data:;"><meta http-equiv="refresh" content="0;'
+             '/.well-known/sgcaptcha/?r=%2F&y=ipr:1.2.3.4:1.5"></meta></head></html>')
+    assert got(shell) == ("blocked", "challenge:sgcaptcha"), f"C2 fail: SiteGround shell {got(shell)}"
+    cf = "<title>Just a moment...</title>" + "<script>/*" + "x" * 4000 + "*/</script>"
+    assert got(cf) == ("blocked", "challenge:just a moment"), "C2 fail: Cloudflare challenge"
+    assert got("<div id='captcha'>Are you human?</div>" + "<script>/*" + "x" * 4000 + "*/</script>") \
+        == ("blocked", "shell:captcha"), "C2 fail: captcha-only page"
+    cut = _read_fake_site("<script>/*captcha" + "x" * 4000 + "*/</script>", truncated=True)
+    assert (cut["status"], cut["block_rule"]) == ("unknown", ""), "C2 fail: cut-off read called blocked"
+    assert got('<meta http-equiv="refresh" content="0;url=/x">') == ("blocked", "shell:meta-refresh")
+
+
+def _test_c3_visible_text():
+    t = _visible_text('<title>Acme</title><style>.dispatcher{}</style><script>el.dispatchEvent(x)</script>'
+                      '<p>We\u2019re  hiring</p><img alt="Call us 24/7"><input type="hidden" value="secret">')
+    assert t == "Acme We're hiring | Call us 24/7", f"C3 fail: visible text {t!r}"
+
+    link = _FILLER + '<a href="/careers">Careers</a>'
+
+    def role(page):
+        return _read_fake_site(link, careers=page)["own_site_hiring"]
+    assert role("<script>b.dispatchEvent(new Event('x'))</script><h1>Join our team</h1><p>Plumbers wanted</p>") is None, \
+        "C3 fail: dispatchEvent read as a dispatcher role"
+    got = role("<h1>We are hiring</h1><p>Dispatcher and front desk. Apply now.</p>")
+    assert got and got["roles"] == ["dispatcher", "front desk"], f"C3 fail: real careers page {got}"
+    assert role("<h1>Now Hiring Plumber</h1><p>Office managers too</p>")["verbs"] == ["now hiring"], \
+        "C3 fail: 'Now Hiring Plumber' lost its verb"
+    assert role("<h1>Job openings</h1><p>Customer service representatives</p>"), "C3 fail: plural lost"
+    assert role("<h1>Now hiring</h1><p>Re-scheduling and rescheduling</p>") is None, \
+        "C3 fail: role matched inside another word"
+
+    def load(html):
+        return {s["name"] for s in _read_fake_site(_FILLER + html)["load_signals"]}
+    assert "emergency_hours" not in load("<li>24/7 Client Access</li>"), "C3 fail: client access read as intake"
+    assert "emergency_hours" not in load("<p>Your portal is available 24/7</p>"), "C3 fail: portal uptime"
+    assert "emergency_hours" not in load("<script>var a='24/7 emergency service'</script>"), "C3 fail: script text"
+    for real in ("24/7 emergency service", "Burst pipe? We answer 24 hours. 24 hour plumber",
+                 "<a>Login</a> 24/7 Emergency Repair"):
+        assert "emergency_hours" in load(f"<p>{real}</p>"), f"C3 fail: real emergency line lost: {real}"
+
+
+def _test_c10_service_area():
+    # structured address first
+    def geo(phones, city="", state="CA", name="", host="", address=""):
+        return geo_verdict(phones, [host] if host else [], name,
+                           {"address": address or f"1 Main St, {city}, {state}", "city": city, "state": state})
+    for want, args, kw in (
+            ("local", (["(619) 225-1131"], "Oceanside"), {}),
+            ("local", (["(951) 225-1131"], "Murrieta"), {}),
+            ("local", ([], "Vista"), {}),
+            ("out_of_area", (["(760) 225-1131"], "Chula Vista"), {}),
+            ("out_of_area", (["(619) 225-1131"], "San Diego"), {}),
+            ("out_of_area", (["(858) 225-1131"], "San Diego"), {}),
+            ("local", (["(858) 225-1131"], "San Diego"),
+             {"address": "11770 Bernardo Plaza Ct, San Diego, CA, 92128"}),
+            ("out_of_area", (["(909) 225-1131"], "Ontario"), {}),
+            ("out_of_area", (["(760) 225-1131"], "Vista", "NY"), {})):
+        assert geo(*args, **kw) == want, f"C10 fail: {args} {kw} -> {geo(*args, **kw)}, want {want}"
+    # no address: codes, then unknown
+    for code, want in (("951", "local"), ("909", "local"), ("760", "local"), ("442", "local"),
+                       ("858", "local"), ("619", "out_of_area"), ("949", "out_of_area"),
+                       ("714", "out_of_area"), ("213", "out_of_area"), ("800", "unknown")):
+        assert geo_verdict([f"({code}) 225-1131"], []) == want, f"C10 fail: area code {code}"
+    assert assess_eligibility("https://bayplumbing.com/", "Bay Plumbing", "Plumbing", ["(760) 225-1131"],
+                              ["bayplumbing.com"], {"city": "Chula Vista", "state": "CA",
+                                                    "address": "1 Main St, Chula Vista, CA"})[0] == "research"
+    for url, want in (("https://acmefence.com/", "eligible"), ("https://acmefence.com/locations/murrieta", "research")):
+        assert assess_eligibility(url, "Murrieta Acme Fence", "Fencing", ["(214) 225-1131"],
+                                  ["acmefence.com"])[0] == want, f"C10 fail: name evidence on {url}"
+    # free text
+    for text, out in (("Plumber jobs in San Antonio, TX", True), ("Bay Plumbing, Chula Vista, CA", True),
+                      ("Serving North San Diego County", False), ("Best plumbers in San Diego", False),
+                      ("Austin & Sons Law", False), ("Campbell Bookkeeping Solutions", True), ("Roofing in Campbell, CA", True),
+                      ("Vista, CA plumber, also Chula Vista", False), ("Menifee, AR police", True),
+                      ("City of Alhambra jobs", True), ("Corona, or Norco", False),
+                      ("La Vista, NE and Dallas, TX", True)):
+        assert _mentions_out_of_area(text) is out, f"C10 fail: {text!r} should be out_of_area={out}"
+    # names
+    assert clean_name("Emergency Plumber in Escondido, CA - Bestway Plumbing") == "Bestway Plumbing"
+    assert clean_name("Elite Temecula Carpet Cleaning") == "Elite Temecula Carpet Cleaning"
+    assert _is_generic_name("Palm Desert, CA") and not _is_generic_name("Vista Point Plumbing")
+    # JSON-LD: an in-area branch wins over the head office
+    ld = parse_jsonld('<script type="application/ld+json">[' + ",".join(
+        '{"address":{"streetAddress":"1 A St","addressLocality":"%s","addressRegion":"CA"}}' % c
+        for c in ("Irvine", "Carlsbad")) + "]</script>")
+    assert (ld["city"], ld["state"]) == ("Carlsbad", "CA"), f"C10 fail: json-ld place {ld}"
+    # discovery reaches every city of the regions it names
+    queries = " | ".join(q for g in TRADE_GROUPS for k, v in g.items() if k[0] != "_" for q in v)
+    assert len(TRADE_GROUPS) == 16 and all(c in queries for r in DISCOVERY_REGIONS for c in r)
+
+
+def _test_c4_entity_resolution():
+    def match(name, host, title, snippet="", url="https://example.org/x", phones=("(951) 225-1131",)):
+        return _entity_match({"name": name, "own_domains": [host], "phones": list(phones)},
+                             {"title": title, "snippet": snippet, "url": url})
+    trust = ("Trust Company", "trustuscompany.com")
+    jensen = ("Jensen Property Management", "jensenpropertymanagement.biz")
+    alhambra = ("Landscape Architects-The Alhambra Group", "alhambragroup.net")
+    for want, args, kw in (
+            ("reject", (*trust, "Trust Company of Oklahoma", "a financial planner in Tulsa, Oklahoma, United States"), {}),
+            ("reject", (*trust, "Alta Trust Company - 138 Reviews - Finance in Lone Tree, CO - Birdeye"), {}),
+            ("reject", (*jensen, "Now Hiring 26 Property Management Assistant Jobs, Employment in Jensen",
+                        "jobs available in Jensen Beach, FL on Indeed.com"), {}),
+            ("reject", (*alhambra, "Cad Drafter Jobs in Alhambra, CA (NOW HIRING) - ZipRecruiter"), {}),
+            ("reject", (*alhambra, "Overrated - Review of The Alhambra, Granada, Spain - Tripadvisor"), {}),
+            ("reject", ("Plumb Doc", "calltheplumbdoc.com", "Plumb Doc Inc", "a plumber in Ontario, Canada"), {}),
+            ("strong", (*trust, "Reviews", "Contact trustuscompany.com for details"), {}),
+            ("strong", (*trust, "About us"), {"url": "https://www.trustuscompany.com/reviews"}),
+            ("strong", (*trust, "Trust Company", "Call (951) 225-1131 today"), {}),
+            ("strong", (*jensen, "Jensen Property Management - Murrieta, CA - Yelp"), {}),
+            ("strong", ("Temecula Carpet Cleaners 951-482-7840 Best Carpet Cleaning", "temeculacarpetcleaners.com",
+                        "Temecula Carpet Cleaners — Dry Cleaning in Temecula, CA"), {}),
+            ("weak", (*jensen, "Jensen Property Management reviews"), {}),
+            ("weak", (*jensen, "Property Management jobs in Murrieta, CA"), {}),
+            ("weak", (*jensen, "Jensen Smith, Murrieta"), {})):
+        assert match(*args, **kw) == want, f"C4 fail: {args[2]!r} -> {match(*args, **kw)}, want {want}"
+
+    # only strong complaints score, qualify and get pitched
+    sq = {"status": "up", "confidence": "high", "website_score": 5,
+          "automation_gaps": ["no CRM", "no marketing tools", "no analytics"]}
+
+    def biz(kind, n=2):
+        return {"name": "Acme Fiduciary", "trade": "Accounting", "phones": ["(951) 225-1131"],
+                "own_domains": ["acmefid.com"], "review_negative": True, "eligibility_state": "eligible",
+                "review_signals": [{"title": "t", "complaints": ["no response"], "entity_match": kind}] * n,
+                "site_quality": sq}
+    for kind, n, points in (("strong", 2, 25), ("strong", 1, 0), ("weak", 3, 0), ("reject", 3, 0)):
+        b = biz(kind, n)
+        assert qualify_lead(b, sq)["breakdown"]["named_pain"] == points, f"C4 fail: {n} {kind} complaints"
+        b["lead_score"] = qualify_lead(b, sq)
+        said = pitch_for(b) + _weekly_card_html(b, 1) + " ".join(_weekly_fallback_draft(b))
+        assert bool(re.search(r"slow (?:to )?respon|slow/no", said)) is bool(points), \
+            f"C4 fail: {n} {kind} complaints in the pitch"
+        assert not re.search(r"no (?:CRM|marketing tools)", said), "C4 fail: tool guess in the pitch"
+    # a namesake's posting is no hiring evidence; the new searches store the verdict
+    import unittest.mock as mock
+    hits = [{"title": "Acme Fiduciary now hiring receptionist - Dallas, TX", "content": "", "url": "https://j.com/1"},
+            {"title": "Acme Fiduciary now hiring", "content": "front desk", "url": "https://j.com/2"},
+            {"title": "Acme Fiduciary now hiring", "content": "Dispatcher, Murrieta, CA", "url": "https://j.com/3"}]
+    c = {"businesses": {"k": {k: v for k, v in biz("weak", 0).items() if k != "review_signals"}}}
+    with mock.patch.dict(globals(), {"searx_search": lambda *a, **k: hits}), mock.patch.object(time, "sleep"):
+        search_hiring_signals("Acme Fiduciary", "k", c)
+    got = c["businesses"]["k"]
+    assert got["hiring_role_match"] and {h["entity_match"] for h in got["hiring_signals"]} == {"strong", "weak"} \
+        and got["hiring_signals"][0]["entity_match"] == "strong", f"C4 fail: stored rows {got['hiring_signals']}"
+    # cached gap wording and stamps are migrated on load
+    with _scratch_files():
+        save_cache({"businesses": {"k": {**biz("strong"), "lead_score": {}, "last_seen": "2999", "first_seen": "2999",
+                                         "review_signals": [{"title": "Trust of Tulsa, OK", "url": "", "snippet": "",
+                                                             "complaints": ["rude"]}] * 2}}})
+        k = load_cache()["businesses"]["k"]
+    assert k["review_negative"] is False and k["review_signals"][0]["entity_match"] == "reject"
+    assert k["site_quality"]["automation_gaps"][0] == "no CRM seen on homepage", "C4 fail: gap wording"
+
+
+def _test_c5_scoring_floor():
+    up = {"status": "up", "confidence": "high", "website_score": 5, "automation_gaps": []}
+
+    def growth(trade, sq=up, **row):
+        rows = [{"title": "Now hiring", "url": "https://j.com/1", "entity_match": "strong", **row}] if row else []
+        return qualify_lead({"trade": trade, "phones": ["(951) 225-1131"], "own_domains": ["a.com"],
+                             "hiring_signals": rows}, sq)["breakdown"]["growth_budget"]
+    job = {"source_kind": "job_board"}
+    for trade, prior in (("Accounting", 8), ("Plumbing", 5), ("Painting", 0)):
+        assert growth(trade) == prior, f"C5 fail: {trade} prior {growth(trade)}"
+        assert growth(trade, **job) == max(prior, 6), f"C5 fail: weak hiring under the {trade} prior"
+    assert growth("Accounting", roles=["receptionist"], **job) == 15
+    assert growth("Accounting", {"status": "blocked", "confidence": "low"}, **job) == 6, \
+        "C5 fail: trade prior awarded on a site we could not read"
+    for status in ("down", "blocked", "unknown"):
+        got = qualify_lead({"trade": "Accounting", "phones": ["(951) 225-1131"], "own_domains": ["a.com"]},
+                           {"status": status, "confidence": "low", "website_score": -1})
+        assert got["score"] == 0 and got["tier"] == "Cold", f"C5 fail: {status} site scored {got['score']}"
+
+
+def _test_c9_platforms():
+    def got(html, **kw):
+        sq = _read_fake_site(_FILLER + html, **kw)
+        return sq["has_platform"], sq["has_booking_system"], sq["automation_gaps"]
+    plat, book, gaps = got("<script>(function(q,w){w.src='https://static.servicetitan.com/webscheduler/shim.js';})();</script>")
+    assert plat == ["ServiceTitan"] and book and "runs ServiceTitan" in gaps \
+        and not any("CRM" in g or "booking" in g for g in gaps), f"C9 fail: inline loader {plat} {book} {gaps}"
+    assert got('<script data-src="https://buildertrend.net/leads/contactforms/js/btClientContactForm.js"></script>')[0] \
+        == ["Buildertrend"], "C9 fail: lazy-loaded script"
+    plat, book, _ = got('<a href="https://book.housecallpro.com/book/Acme/1?v2=true">Book now</a>')
+    assert plat == ["Housecall Pro"] and book == ["Housecall Pro"], "C9 fail: booking link"
+    assert got("<script>ScheduleEngine.show()</script>")[1] == ["ScheduleEngine"], "C9 fail: ScheduleEngine"
+    assert got('<a href="https://acme.appfolio.com/connect/users/sign_in">Tenant login</a>')[0] == ["AppFolio"]
+    for no in ('<a href="https://www.servicetitan.com/">Powered by ServiceTitan</a>',
+               '<a href="https://buildertrend.com"><img src="https://buildertrend.com/logo.png" alt="Buildertrend"></a>',
+               '<a href="https://network.procore.com/p/acme">Procore profile</a>',
+               '<script>var links=["https:\\/\\/www.housecallpro.com\\/pro"]</script>',
+               "<p>We use Jobber and ServiceTitan.</p>"):
+        assert got(no)[0] == [], f"C9 fail: {no} read as usage"
+    assert got('<script src="https://static.procore.com/x.js"></script>', host="network.procore.com")[0] == [], \
+        "C9 fail: vendor's own site"
+    a = {"status": "up", "confidence": "high", "website_score": 5, "automation_gaps": []}
+    b = {"trade": "Painting", "phones": ["(951) 225-1131"], "own_domains": ["a.com"]}
+    assert qualify_lead(b, a)["score"] == qualify_lead(b, {**a, "has_platform": ["Jobber"]})["score"], \
+        "C9 fail: a platform changed the score"
+
+
+def _test_c6_unfreeze():
+    old = "2026-09-01T00:00:00+00:00"
+
+    def rec(name, url, phone="(951) 225-1131", **kw):
+        return {"name": name, "url": url, "own_domains": [url.split("/")[0]], "phones": [phone],
+                "trade": "Auto Repair", "has_own_site": True, "first_seen": old, "last_seen": old,
+                "directory_record": True, "hiring_checked": True, "hiring_checked_at": old,
+                "lead_score": {"score": 0, "tier": "Cold"},
+                "site_quality": {"status": "unknown", "confidence": "low", "website_score": 4,
+                                 "automation_gaps": ["no booking system"]}, **kw}
+    with _scratch_files():
+        save_cache({"businesses": {
+            "bear": rec("Bearautocare", "bearautocare.com/murrieta"),
+            "khan": rec("Khan Attorneys", "khanattorneys.com/contact-us", "(951) 225-1132"),
+            "nn": rec("Nn CPAs", "nncpas.com", "(951) 225-1133"),
+            "list": rec("Lawyers in Murrieta", "lawyerland.com/lawyers/local/murrieta/ca", "(951) 225-1134"),
+            "far": rec("Pasadena Smog Shop", "smogshop.com", "(951) 225-1135",
+                       review_signals=[{"title": "kept", "url": ""}])}})
+        biz = load_cache()["businesses"]
+    for k in ("bear", "khan", "nn"):
+        b = biz[k]                       # also proves an unfrozen firm is not pruned on the same load
+        assert not b.get("directory_record") and b["eligibility_state"] == "eligible" \
+            and b["site_quality"]["status"] == "up" and b["lead_score"]["score"] > 0 \
+            and not b.get("hiring_checked"), f"C6 fail: {k} still frozen: {b}"
+    assert biz["list"]["directory_record"] and biz["list"]["eligibility_state"] == "rejected"
+    assert biz["far"]["directory_record"] and biz["far"]["eligibility_state"] == "research" \
+        and biz["far"]["lead_score"]["score"] == 0 and biz["far"]["review_signals"], \
+        "C6 fail: out-of-area record changed state or lost evidence"
+
+
+def _test_c7_search_outage_and_freshness():
+    import io
+    import unittest.mock as mock
+    now = datetime.now(timezone.utc)
+
+    def ago(days):
+        return (now - timedelta(days=days)).isoformat()
+
+    def answer(payload):
+        return mock.patch.object(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(json.dumps(payload).encode()))
+    with mock.patch.object(time, "sleep"):
+        with answer({"results": [], "unresponsive_engines": [["google", "timeout"]]}):
+            assert _search_failed(searx_search("x")), "C7 fail: suspended engines read as 'nothing found'"
+        with answer({"results": []}):
+            assert not _search_failed(searx_search("x")), "C7 fail: an honest empty answer read as an outage"
+        with mock.patch.object(urllib.request, "urlopen", side_effect=urllib.error.URLError("down")):
+            assert _search_failed(searx_search("x")), "C7 fail: connection error read as 'nothing found'"
+
+    empty, down = SearchResults(), SearchResults()
+    down.ok = False
+    prior = {"name": "Acme Fiduciary", "own_domains": ["acmefid.com"], "hiring_checked": True,
+             "hiring_checked_at": ago(30), "hiring_signals": [{"title": "kept"}],
+             "review_checked": True, "review_checked_at": ago(30), "review_signals": [{"title": "kept"}]}
+    for kind, search in (("hiring", search_hiring_signals), ("review", search_review_signals)):
+        for result, stamped in ((down, False), (empty, True)):
+            c = {"businesses": {"k": json.loads(json.dumps(prior))}}
+            with mock.patch.dict(globals(), {"searx_search": lambda *a, **k: result}), mock.patch.object(time, "sleep"):
+                got = search("Acme Fiduciary", "k", c)
+            b = c["businesses"]["k"]
+            assert _check_is_fresh(b, kind) is stamped and bool(b[f"{kind}_signals"]) is not stamped \
+                and (got is None) is not stamped, f"C7 fail: {kind} after ok={result.ok}: {b}"
+
+    # one freshness rule, and undated or broken stamps are stale
+    for stamp, fresh in ((ago(1), True), (ago(14), True), (ago(16), False), (None, False), ("junk", False)):
+        assert _check_is_fresh({"hiring_checked": True, "hiring_checked_at": stamp}, "hiring") is fresh, stamp
+    assert not _check_is_fresh({"hiring_checked_at": ago(1)}, "hiring")
+
+    # overdue re-checks get a share of the sweep; firms that failed today wait
+    sq = {"status": "up", "confidence": "high", "website_score": 5, "automation_gaps": []}
+    done = {"hiring_checked": True, "review_checked": True, "hiring_checked_at": ago(30), "review_checked_at": ago(30)}
+    base = {"site_quality": sq, "trade": "Painting", "phones": ["(951) 225-1131"], "eligibility_state": "eligible",
+            "has_own_site": False, "own_domains": [], "lead_score": {"score": 1}, "last_seen": ago(0),
+            "first_seen": ago(0)}
+    bizs = {f"new{n}": {**base, "name": f"Newfirm{n} Painting"} for n in range(9)}
+    bizs |= {f"old{n}": {**base, **done, "name": f"Oldfirm{n} Painting"} for n in range(9)}
+    bizs["failed"] = {**base, "name": "Failedfirm Painting", "search_failed_at": ago(0)}
+    order = [c[2] for c in sweep_order(signal_sweep_candidates({"businesses": bizs}))]
+    assert [k[:3] for k in order[:6]] == ["new", "new", "old"] * 2 and order[-1] == "failed" \
+        and len(order) == 19, f"C7 fail: sweep order {order}"
+
+    # main(): a stale check really re-runs, inside the allowance; an outage stops it
+    def sweep(result):
+        asked = []
+
+        def search(q, *a, **k):
+            asked.append(q)
+            return result
+        with _scratch_files():
+            save_cache({"businesses": json.loads(json.dumps(bizs)), "last_group": 0, "runs": 0, "last_run": None})
+            with mock.patch.object(sys, "argv", ["x", "--group", "3", "--delay", "0"]), \
+                    mock.patch.object(time, "sleep"), mock.patch.dict(globals(), {
+                        "searx_search": search, "run_collector": lambda n, f, *a, **k: f(*a, **k)}):
+                try:
+                    main()
+                except SystemExit:
+                    pass
+            return [q for q in asked if "firm" in q], json.loads(CACHE_FILE.read_text())["businesses"]
+    asked, after = sweep(empty)
+    assert sum(_check_is_fresh(b, k) for b in after.values() for k in ("hiring", "review")) == SIGNAL_SWEEP_LIMIT
+    assert _signal_checked_recently(after["old0"]), "C7 fail: overdue check was not re-run"
+    asked, after = sweep(down)
+    assert len(asked) == SIGNAL_MAX_FAILURES and not any(
+        _check_is_fresh(b, k) for b in after.values() for k in ("hiring", "review")), \
+        f"C7 fail: outage left {asked}"
+
+
+def _test_c8_provenance_and_repair_modes():
+    import unittest.mock as mock
+    sq = _read_fake_site(_FILLER + '<a href="/contact">Contact</a><iframe src="https://www.google.com/maps/embed?x"></iframe>'
+                         '<iframe src="/local.html"></iframe>', contact="<p>Ask for Zebulon</p>")
+    assert sq["pages_scanned"] == ["https://example-plumbing.com/", "https://example-plumbing.com/contact"] \
+        and sq["iframes"] == ["www.google.com"] and sq["page_truncated"] is False, f"C8 fail: provenance {sq}"
+    assert "Zebulon" in unpack_text(sq["text_gz"]) and unpack_text("") == ""
+    assert len(unpack_text(_pack_text("x" * 99999))) == TEXT_EXTRACT_MAX_CHARS, "C8 fail: extract not capped"
+    assert not {"text_gz", "pages_scanned", "iframes", "block_rule"} & AI_REVIEW_SUBSTANTIVE_KEYS
+
+    def rec(host, status, **kw):
+        return {"name": host.split(".")[0].title() + " Painting", "trade": "Painting", "url": host,
+                "own_domains": [host], "phones": ["(951) 225-1131"], "eligibility_state": "eligible",
+                "site_quality": {"status": status, "confidence": "high" if status == "up" else "low",
+                                 "website_score": 5 if status == "up" else -1, "automation_gaps": [],
+                                 "phones": ["(951) 225-1131"]}, **kw}
+
+    def fake(domain, trade=""):
+        return _base_result("unknown", "low", []) if domain.startswith("dead") else {**sq, "phones": ["(951) 225-1132"]}
+    quiet = mock.patch.dict(globals(), {"check_website": fake})
+    with quiet, mock.patch.object(time, "sleep"):
+        # --reverify-phones crashed on its first record (NameError: rec)
+        c = {"businesses": {"a": rec("acme.com", "up")}}
+        assert reverify_cached_contact_paths(c, limit=5) == 1 \
+            and c["businesses"]["a"]["phones"] == ["(951) 225-1132"], "C8 fail: --reverify-phones"
+        # --backfill-sites: blocked first, good reads survive a failed re-read
+        with _scratch_files():
+            c = {"businesses": {"up": rec("fine.com", "up"), "dead": rec("dead.com", "up"),
+                                "blocked": rec("wall.com", "blocked"),
+                                "new": rec("new.com", "up")}}
+            c["businesses"]["new"]["site_quality"]["block_rule"] = ""
+            backfill_sites(c, 1)
+            assert c["businesses"]["blocked"]["site_quality"]["status"] == "up", "C8 fail: blocked site not first"
+            done = backfill_sites(c, 9)
+            assert sum(done.values()) == 2 and c["businesses"]["dead"]["site_quality"]["status"] == "up" \
+                and CACHE_FILE.exists() and not backfill_sites(c, 9), f"C8 fail: backfill {done}"
+        # --coverage writes nothing unless told where
+        with _scratch_files() as td:
+            generate_coverage_report(c)
+            assert not list(td.rglob("*.json")), "C8 fail: --coverage wrote a file unasked"
+            generate_coverage_report(c, out_path=td / "x" / "cov.json")
+            assert (td / "x" / "cov.json").exists()
+
+
+def _test_c1_retention_and_cache_safety():
+    import unittest.mock as mock
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(days=60)).isoformat()
+    ancient = (now - timedelta(days=400)).isoformat()
+    up = {"status": "up", "confidence": "high", "website_score": 5, "automation_gaps": [],
+          "phones": [], "emails": []}
+
+    def rec(host, name, **kw):
+        return {"name": name, "trade": "Painting", "phones": ["(951) 225-1131"],
+                "own_domains": [host], "dir_domains": [], "has_own_site": True, "snippet": "",
+                "url": host, "first_seen": old, "last_seen": old, "site_quality": None, **kw}
+
+    def cache_of(**bizs):
+        return {"businesses": bizs, "signals": [], "fb_groups": [], "last_group": 2,
+                "runs": 1, "last_run": old}
+
+    with _scratch_files() as td:
+        # retention: unread, unreadable and Warm survive; read-and-Cold is pruned
+        warm = rec("keenan-law.com", "Keenan Law", trade="Accounting", phones=["(951) 225-1131", "(951) 225-1132"],
+                   site_quality=dict(up, website_score=3), lead_score={"score": 45, "tier": "Warm"})
+        CACHE_FILE.write_text(json.dumps(cache_of(
+            unread=rec("unread.com", "Unread Painting Co", last_seen=ancient),
+            blocked=rec("blocked.com", "Blocked Painting Co",
+                        site_quality={"status": "blocked", "confidence": "low", "website_score": -1}),
+            warm=warm,
+            was_warm=rec("waswarm.com", "Waswarm Painting Co", site_quality=dict(up),
+                         last_warm_at=old, lead_score={"score": 5, "tier": "Cold"}),
+            cold=rec("coldread.com", "Coldread Painting Co", site_quality=dict(up),
+                     lead_score={"score": 5, "tier": "Cold"}),
+            dead=rec("dead.com", "Dead Painting Co", last_seen=ancient,
+                     site_quality={"status": "unknown", "confidence": "low", "website_score": -1}))))
+        kept = set(load_cache()["businesses"])
+        assert kept == {"unread", "blocked", "warm", "was_warm"}, f"C1 fail: retention kept {kept}"
+
+        # a truncated file aborts, is preserved, and is never overwritten
+        for broken in (json.dumps(cache_of(a=rec("a.com", "Aco Painting")))[:80], "", "[]"):
+            CACHE_FILE.write_text(broken)
+            try:
+                load_cache()
+                raise AssertionError("C1 fail: unreadable cache did not abort")
+            except SystemExit as ex:
+                assert ex.code not in (0, None), "C1 fail: unreadable cache exited 0"
+            assert CACHE_FILE.read_text() == broken, "C1 fail: unreadable cache was modified"
+            assert any(p.read_text() == broken for p in REPORT_DIR.glob("cache-corrupt-*")), \
+                "C1 fail: unreadable cache was not preserved"
+
+        # a failed save leaves the previous file whole and no temp litter
+        save_cache(cache_of(a=rec("a.com", "Aco Painting")))
+        good = CACHE_FILE.read_text()
+        with mock.patch.object(os, "replace", side_effect=OSError("disk")):
+            try:
+                save_cache(cache_of())
+            except OSError:
+                pass
+        assert CACHE_FILE.read_text() == good, "C1 fail: failed save damaged the cache"
+        assert not list(td.glob(".*tmp*")), "C1 fail: temp file left behind"
+
+        # a repeat sighting refreshes last_seen, even under a junk page title
+        for url, title in (("https://www.acmepaintingco.com/", "Acme Painting Co"),
+                           ("https://acmepaintingco.com/contact", "Contact Us")):
+            c = cache_of(acme=rec("acmepaintingco.com", "Acme Painting Co"))
+            ingest_search_result(c, {"url": url, "title": title}, "Painting", now, _sighting_index(c))
+            assert c["businesses"]["acme"]["last_seen"] == now.isoformat(), \
+                f"C1 fail: sighting did not refresh last_seen ({url})"
+            assert len(c["businesses"]) == 1, "C1 fail: sighting created a duplicate"
+
+        # main(): the rotation and the finds are on disk before the website loop,
+        # and the soft deadline ends the run cleanly instead of being killed.
+        class _Killed(BaseException):
             pass
-    return {"businesses": {}, "signals": [], "fb_groups": [], "last_group": -1, "runs": 0, "last_run": None}
+
+        def _run(check, *argv):
+            hit = [{"url": "https://freshfindpainting.com/", "title": "Freshfind Painting",
+                    "content": "(951) 225-1131"}]
+            with mock.patch.object(sys, "argv", ["x", "--group", "3", "--delay", "0", *argv]), \
+                    mock.patch.object(time, "sleep"), \
+                    mock.patch.dict(globals(), {"searx_search": lambda *a, **k: hit,
+                                                "check_website": check,
+                                                "run_collector": lambda n, f, *a, **k: f(*a, **k)}):
+                try:
+                    main()
+                except SystemExit as ex:
+                    return ex.code
+                except _Killed:
+                    return "killed"
+
+        def _kill(*a):
+            raise _Killed
+        save_cache(cache_of())
+        assert _run(_kill) == "killed"
+        disk = json.loads(CACHE_FILE.read_text())
+        assert disk["last_group"] == 3 and disk["businesses"], \
+            "C1 fail: discovery/rotation not saved before the website loop"
+
+        save_cache(cache_of(**{f"b{n}": rec(f"site{n}.com", f"Site{n} Painting Co") for n in range(9)}))
+        reads = []
+
+        def _slow(domain, trade=""):
+            reads.append(domain)
+            if len(reads) == 2:
+                globals()["_DEADLINE"] = time.monotonic() - 1
+            return dict(up)
+        assert _run(_slow) == 0, "C1 fail: deadline run did not exit 0"
+        assert len(reads) == 2, f"C1 fail: {len(reads)} sites read past the deadline"
+        disk = json.loads(CACHE_FILE.read_text())
+        assert sum(bool(b["site_quality"]) for b in disk["businesses"].values()) == 2 \
+            and disk["runs"] == 2, "C1 fail: deadline run did not save its work"
+
+
+def _retain(biz, now):
+    """C1: should this record survive the retention pass? See RETENTION_*."""
+    # SGW-942: NEVER let a data-quality pass destroy a lead. A record demoted to
+    # Cold by our own repair logic rather than by new evidence is exempt (this is
+    # how Superior Virtual Bookkeeping was lost: a phone purge dropped its score,
+    # flipped it Cold, and the sweep then removed it).
+    if any(k in biz for k in ("phones_superseded", "phones_dropped_shared",
+                              "contact_reverified_at", "restored_from",
+                              "_retired", "merged_from", "directory_record")):
+        return True
+
+    def within(stamp, days):
+        return (stamp or "") > (now - timedelta(days=days)).isoformat()
+
+    sq = biz.get("site_quality")
+    if biz.get("eligibility_state") != "rejected":
+        if not sq:
+            return True                  # never read — nothing to judge it on
+        if sq.get("status") != "up" and sq.get("website_score", -1) in (None, -1) \
+                and within(biz.get("last_seen"), RETENTION_UNREADABLE_DAYS):
+            return True                  # UNKNOWN is not Cold (AGENTS.md §1b)
+    ls = biz.get("lead_score")
+    if isinstance(ls, dict) and ls.get("tier") in ("Hot", "Warm"):
+        return True
+    # a firm just freed from a wrong directory flag gets time to be re-checked
+    if within(biz.get("directory_cleared_at"), RETENTION_WARM_DAYS):
+        return True
+    return within(biz.get("last_warm_at"), RETENTION_WARM_DAYS) \
+        or within(biz.get("last_seen"), RETENTION_COLD_DAYS)
+
+
+def _unfreeze(biz, now):
+    """Undo what the old one-way directory flag did to a record (C6).
+
+    It overwrote the site status and deleted the signals. A website_score of 0
+    or more only ever comes from a completed read, so the status is restored; the
+    signals are gone, so their checks are marked as never done and re-collected."""
+    biz["directory_cleared_at"] = now.isoformat()
+    sq = biz.get("site_quality") or {}
+    if (sq.get("website_score") if sq.get("website_score") is not None else -1) >= 0:
+        sq["status"], sq["confidence"] = "up", "high"
+    for kind in ("hiring", "review"):
+        if not biz.get(f"{kind}_signals"):
+            biz.pop(f"{kind}_checked", None)
+            biz.pop(f"{kind}_checked_at", None)
+
+
+def _stamp_warm(cache, now):
+    """Remember when a record was last Warm/Hot, so a lead demoted by a scoring
+    or evidence fix gets RETENTION_WARM_DAYS rather than the 7-day Cold cutoff."""
+    for biz in cache["businesses"].values():
+        ls = biz.get("lead_score")
+        if isinstance(ls, dict) and ls.get("tier") in ("Hot", "Warm"):
+            biz["last_warm_at"] = now.isoformat()
+
+
+def _abort_on_unreadable_cache(err):
+    """C1: a cache that exists but does not parse must never become an empty
+    cache — the next save would overwrite every lead. Keep a copy, then exit
+    non-zero so nothing later in the run can write."""
+    kept = ""
+    try:
+        REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        # three runs a day hit the same broken file; keep one copy of it, not many
+        same = [p for p in REPORT_DIR.glob("cache-corrupt-*.json")
+                if filecmp.cmp(p, CACHE_FILE, shallow=False)]
+        copy = same[0] if same else REPORT_DIR / (
+            f"cache-corrupt-{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.json")
+        if not same:
+            shutil.copy2(CACHE_FILE, copy)
+        kept = f" A copy is at {copy}."
+    except OSError as e:
+        kept = f" Could not copy it ({e})."
+    log(f"FATAL: cache {CACHE_FILE} is unreadable ({err}).{kept} Nothing was "
+        f"written. Restore the newest good {REPORT_DIR}/cache-backup-*.json.")
+    raise SystemExit(2)
+
+
+def load_cache():
+    """Load the cache, re-apply the identity/eligibility sweeps, then prune.
+
+    Pruning runs LAST, on the refreshed tier, so a record held at Cold by a
+    since-fixed scoring bug is re-scored before it can be deleted. A missing file
+    is a first run; an unreadable one aborts (see _abort_on_unreadable_cache)."""
+    if not CACHE_FILE.exists():
+        return {"businesses": {}, "signals": [], "fb_groups": [], "last_group": -1, "runs": 0, "last_run": None}
+    try:
+        with open(CACHE_FILE, encoding="utf-8") as f:
+            cache = json.load(f)
+        if not isinstance(cache, dict) or not isinstance(cache.get("businesses"), dict):
+            raise ValueError("no 'businesses' object")
+    except (ValueError, OSError) as e:   # JSONDecodeError and UnicodeDecodeError are ValueErrors
+        _abort_on_unreadable_cache(e)
+    now = datetime.now(timezone.utc)
+    cutoff_sig = (now - timedelta(days=14)).isoformat()
+    _stamp_warm(cache, now)
+    # SGW-864: sweep — any cached record that is now identifiable as a
+    # directory/SEO listing gets demoted to Cold + zeroed signals so it
+    # stops polluting the top of the report until re-crawled properly.
+    # C6: decided afresh on every load. The flag used to be one-way: it wiped the
+    # evidence and froze 29 firms (Bear Auto Care, Khan Attorneys, NN CPAs) whose
+    # page title had been generic once. Nothing is destroyed any more, and the
+    # flag comes off as soon as the record stops matching.
+    for biz in cache["businesses"].values():
+        if biz.get("_retired"):
+            continue
+        url = biz.get("url", "") or (biz.get("own_domains") or [""])[0]
+        if (_is_directory_record(url, biz.get("name", ""))
+                or _mentions_out_of_area(biz.get("name", "") + " " + url)):
+            biz["directory_record"] = True
+            biz["lead_score"] = {"score": 0, "tier": "Cold",
+                                 "breakdown": {}, "reasons": ["directory/SEO listing — not a real business"]}
+            continue
+        if biz.pop("directory_record", None):
+            _unfreeze(biz, now)
+        # SGW-864 round 2: generic SEO names on real own-sites get the
+        # domain brand instead of junk ("Contact Us" → "Khan Attorneys").
+        if _is_generic_name(biz.get("name", "")) and biz.get("own_domains"):
+            brand = _domain_brand_name(biz["own_domains"][0])
+            if brand:
+                biz["name"] = brand
+    # SGW-938 B1: purge cached phone evidence that fails the canonical
+    # NANP validator — contaminated tel:/JSON-LD values ingested before
+    # the validator fix must not keep inflating contactability.
+    # Also scrub the same garbage from site_quality.phones (the other
+    # place phones are stored).
+    for biz in cache["businesses"].values():
+        cleaned = [p for p in (biz.get("phones") or []) if _normalize_phone(p)]
+        if len(cleaned) != len(biz.get("phones") or []):
+            biz["phones"] = cleaned
+        sq = biz.get("site_quality")
+        if sq and sq.get("phones"):
+            cleaned_sq = [p for p in sq["phones"] if _normalize_phone(p)]
+            if len(cleaned_sq) != len(sq["phones"]):
+                sq["phones"] = cleaned_sq
+    # SGW-942 B1b (revised 2026-09-11): the first cut of this rule was
+    # WRONG — it deleted any number appearing on >1 record, which
+    # stripped genuinely-published numbers (Superior Virtual's real
+    # (951) 440-3498 was published in its own site footer and on a
+    # JSON-LD telephone field). A shared number means two records may
+    # be the SAME business; it does not mean the number is fake.
+    # Correct handling: when records share a number, MERGE the
+    # duplicates into the richest record and retire the others.
+    # Never delete the number itself.
+    merged = merge_duplicate_records(cache)
+    if merged:
+        log(f"duplicate records merged: {merged}")
+    # SGW-942 B2: re-stamp hiring/review signal provenance. Cached
+    # signals written before the classifier fix carry own_site for
+    # aggregator hosts; re-classify so scoring stops crediting them.
+    for biz in cache["businesses"].values():
+        ods = biz.get("own_domains") or []
+        for key in ("hiring_signals", "review_signals"):
+            for sig in (biz.get(key) or []):
+                if not isinstance(sig, dict):
+                    continue
+                sig["source_kind"] = _evidence_source_kind(sig.get("url", ""), ods)
+        _stamp_entity_matches(biz)
+        sq = biz.get("site_quality") or {}
+        if sq.get("automation_gaps"):
+            sq["automation_gaps"] = [TOOL_GAPS.get(g, g) for g in sq["automation_gaps"]]
+        # Scores follow the current rules and stamps, not the ones in force when
+        # the site was last read.
+        if biz.get("site_quality") and not biz.get("directory_record") and not biz.get("_retired"):
+            biz["lead_score"] = qualify_lead(biz, biz["site_quality"])
+    # SGW-941: eligibility gate — after identity re-key + phone purge so
+    # the gate sees resolved names and clean contact paths. Government,
+    # locator/job subdomains, national-enterprise branches, and
+    # directory/SEO listings are rejected (Cold, zeroed score, evidence
+    # preserved); unverifiable records route to research (Cold). The
+    # gate re-runs on every load so newly-ingested junk is caught even
+    # if it slipped the crawl-time check.
+    _elig_counts = apply_eligibility_sweep(cache)
+    log(f"eligibility sweep: {_elig_counts}")
+    _stamp_warm(cache, now)
+    before = len(cache["businesses"])
+    cache["businesses"] = {k: v for k, v in cache["businesses"].items() if _retain(v, now)}
+    if len(cache["businesses"]) != before:
+        log(f"retention: {before - len(cache['businesses'])} read-and-Cold records pruned")
+    # Prune stale signals/fb_groups (no date field → keep to be safe)
+    cache["signals"] = [s for s in cache.get("signals", []) if s.get("date", "z") > cutoff_sig]
+    cache["fb_groups"] = [g for g in cache.get("fb_groups", []) if g.get("date", "z") > cutoff_sig]
+    return cache
+
+
+def _atomic_write_json(path, obj):
+    """Write via a temp file in the same directory + fsync + os.replace, so a
+    kill at any point leaves either the old file or the new one, never half."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A collector thread that outlived its timeout may still touch the cache and
+    # make the encoder raise "changed size during iteration"; that is transient.
+    for attempt in range(3):
+        try:
+            data = json.dumps(obj, indent=2)
+            break
+        except RuntimeError:
+            if attempt == 2:
+                raise
+            time.sleep(0.2)
+    path = path.resolve()                # keep a symlinked cache a symlink
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def save_cache(cache):
-    """Save the business cache to disk."""
-    CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    # SGW-938 B3: explicit UTF-8 — matches backup_cache(); non-UTF-8 locale
-    # defaults would otherwise throw on non-ASCII cache content.
-    with open(CACHE_FILE, "w", encoding="utf-8") as f:
-        json.dump(cache, f, indent=2)
+    """Save the business cache to disk (atomic — see _atomic_write_json)."""
+    _atomic_write_json(CACHE_FILE, cache)
 
 
 def backup_cache(cache):
@@ -4188,8 +5297,7 @@ def backup_cache(cache):
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M")
     backup = REPORT_DIR / f"cache-backup-{ts}.json"
-    with open(backup, "w", encoding="utf-8") as f:
-        json.dump(cache, f, indent=2)
+    _atomic_write_json(backup, cache)
     # Keep only the last 10 backups
     backups = sorted(REPORT_DIR.glob("cache-backup-*.json"))
     for old in backups[:-10]:
@@ -4589,13 +5697,14 @@ def pitch_for(biz):
     (process change, existing software, automation, AI) is chosen AFTER
     diagnosis. ponytail: priority table, first match wins."""
     trade = biz.get("trade", "")
-    if biz.get("review_negative"):
+    hiring, role = _hiring_facts(biz)
+    if corroborated(_complaint_rows(biz)):
         return "never miss another intake call — customers say you're slow to respond, we fix that"
-    if biz.get("hiring_role_match"):
+    if role:
         return "the role you're hiring for is eating your margins — we take that workload off your plate"
     if trade in ADMIN_TRADES:
         return "stop letting intake fall through the cracks — your staff gets their time back for billable work"
-    if biz.get("hiring_signals"):
+    if hiring:
         return "the workload behind that job posting is the real cost — we remove it before you pay the salary"
     sq = biz.get("site_quality") or {}
     gaps = sq.get("automation_gaps", [])
@@ -4875,7 +5984,7 @@ def generate_html_report(cache, zip_code="92562", prev_run=None):
 <div class="hero">
     <div class="hero-logo">North Web Pro <span>Lead Scout</span></div>
     <div class="hero-tagline">Your Guide Thru The Digital Wilderness</div>
-    <div class="hero-meta">ZIP <strong>{zip_code}</strong> · Murrieta · Temecula · Wildomar<br>{today} · {total_runs} runs · {new_count} new · {len(hot)} hot leads</div>
+    <div class="hero-meta">ZIP <strong>{zip_code}</strong> · Riverside County · North San Diego County<br>{today} · {total_runs} runs · {new_count} new · {len(hot)} hot leads</div>
 </div>
 <div class="container">
 {body}
@@ -4904,9 +6013,14 @@ def send_report(cache, zip_code, now, prev_run=None):
     if hermes:
         # SGW-938 B4: single REPORT_TARGET; check the subprocess return code
         # instead of printing "sent" regardless. A failing send is a real error.
-        res = subprocess.run([hermes, "send", "-t", REPORT_TARGET,
-            f"Lead Scout Report — {now.strftime('%b %d, %H:%M')} PT\nMEDIA:{report_path}"],
-            timeout=30, capture_output=True, text=True)
+        try:
+            res = subprocess.run([hermes, "send", "-t", REPORT_TARGET,
+                f"Lead Scout Report — {now.strftime('%b %d, %H:%M')} PT\nMEDIA:{report_path}"],
+                timeout=30, capture_output=True, text=True)
+        except subprocess.TimeoutExpired:
+            log("WARNING: hermes send timed out after 30s")
+            print(f"HTML report written (delivery timed out): {report_path}")
+            return
         if res.returncode != 0:
             log(f"WARNING: hermes send failed (rc={res.returncode}): {res.stderr.strip()[:200]}")
             print(f"HTML report written (delivery failed): {report_path}")
@@ -4957,9 +6071,8 @@ def _weekly_has_evidence(biz):
     shell records with nothing observed from filling the brief."""
     sq = biz.get("site_quality") or {}
     phones, emails = _weekly_contact_paths(biz)
-    return bool(phones or emails or sq.get("automation_gaps")
-                or biz.get("hiring_signals") or biz.get("hiring_role_match")
-                or biz.get("review_signals") or biz.get("review_negative"))
+    return bool(phones or emails or _pitch_gaps(sq.get("automation_gaps"))
+                or _hiring_facts(biz)[0] or _strong_rows(biz, "review_signals"))
 
 
 def _weekly_evidence_signals(biz):
@@ -4972,13 +6085,14 @@ def _weekly_evidence_signals(biz):
         sigs.append((f"phone contact captured ({phones[0]})", "phones"))
     if biz.get("own_domains"):
         sigs.append((f"verified own website ({biz['own_domains'][0]})", "own_domains"))
-    for g in sq.get("automation_gaps", [])[:3]:
-        sigs.append((f"missing {g}", "site_quality"))
-    if biz.get("hiring_role_match"):
+    for g in _pitch_gaps(sq.get("automation_gaps"))[:3]:
+        sigs.append((g, "site_quality"))
+    hiring, role = _hiring_facts(biz)
+    if role:
         sigs.append(("hiring an automatable intake/scheduling role", "hiring"))
-    elif biz.get("hiring_signals"):
-        sigs.append((f"hiring evidence ({len(biz['hiring_signals'])} posting(s))", "hiring"))
-    if biz.get("review_negative"):
+    elif hiring:
+        sigs.append((f"hiring evidence ({len(hiring)} posting(s))", "hiring"))
+    if corroborated(_complaint_rows(biz)):
         sigs.append(("reviewers mention slow/no response", "reviews"))
     if sq.get("has_fax"):
         sigs.append(("fax number on site — paper-based intake", "paper_signals"))
@@ -5019,10 +6133,10 @@ def _weekly_hypothesis(biz):
     """Deterministic bottleneck hypothesis — ALWAYS explicitly labeled as
     hypothesis (SGW-940 contract style). Derived from top captured signal."""
     sq = biz.get("site_quality") or {}
-    gaps = sq.get("automation_gaps", [])
-    if biz.get("review_negative"):
+    gaps = _pitch_gaps(sq.get("automation_gaps"))
+    if corroborated(_complaint_rows(biz)):
         return "hypothesis: intake calls are not answered fast enough, so prospects give up before booking"
-    if biz.get("hiring_role_match"):
+    if _hiring_facts(biz)[1]:
         return "hypothesis: intake/scheduling workload outgrew the team, hence the new hire"
     if any(g in gaps for g in ("no booking system", "no booking/chat system")):
         return "hypothesis: calls outside office hours go unanswered — no self-serve booking exists"
@@ -5039,10 +6153,10 @@ def _weekly_impact(biz):
     """Plain-language likely business impact — grounded in captured signals
     only; never invents revenue/volume numbers."""
     sq = biz.get("site_quality") or {}
-    gaps = sq.get("automation_gaps", [])
-    if biz.get("review_negative"):
+    gaps = _pitch_gaps(sq.get("automation_gaps"))
+    if corroborated(_complaint_rows(biz)):
         return "Slow response costs repeat business and referrals — each unanswered intake is a lost job."
-    if biz.get("hiring_role_match"):
+    if _hiring_facts(biz)[1]:
         return "A full-time hire for intake/scheduling work is salary spent on work automation can absorb."
     if any(g in gaps for g in ("no booking system", "no booking/chat system")):
         return "Calls outside office hours go to voicemail — jobs that were never booked are lost revenue."
@@ -5059,21 +6173,21 @@ def _weekly_fallback_draft(biz):
     signals. Reuses the same signal ordering as pitch_for() so the email
     and phone angle agree. Returns (subject, body)."""
     sq = biz.get("site_quality") or {}
-    gaps = sq.get("automation_gaps", [])
+    gaps = _pitch_gaps(sq.get("automation_gaps"))
     name = biz.get("name", "your business")
-    if biz.get("review_negative"):
+    if corroborated(_complaint_rows(biz)):
         return (f"slow response time — {name}",
                 "Hello,\n\nYour reviews mention slow response — that is missed intake, "
                 "and it costs jobs before you ever see them. We find and fix the "
                 "bottleneck so every call gets handled.\n\nWorth a 15-minute look? "
                 "Reply and I'll send what we'd change first.\n— North Web Pro")
-    if biz.get("hiring_role_match"):
+    if _hiring_facts(biz)[1]:
         return (f"the role you're hiring for — {name}",
                 "Hello,\n\nThe position you're hiring for is largely intake/scheduling "
                 "work we can take off your plate before you pay the salary. "
                 "That frees the budget for the role you actually need.\n\n"
                 "15 minutes this week?\n— North Web Pro")
-    if biz.get("hiring_signals"):
+    if _hiring_facts(biz)[0]:
         return (f"the workload behind the posting — {name}",
                 "Hello,\n\nYou're hiring, which means the current workload already "
                 "outpaces the team. We remove the manual intake/admin part so the "
@@ -5096,7 +6210,7 @@ def _weekly_fallback_draft(biz):
                 "handles itself.\n\n— North Web Pro")
     if gaps:
         return (f"what we noticed on your site — {name}",
-                f"Hello,\n\nYour site is missing {' and '.join(gaps[:2])} — each one "
+                f"Hello,\n\nWhat we saw on your site: {' and '.join(gaps[:2])}. Each one "
                 "is a place where work lands on your staff. We find and remove that "
                 "drag.\n\n— North Web Pro")
     return (f"every missed call — {name}",
@@ -5291,23 +6405,8 @@ def write_weekly_brief(cache, top_n=WEEKLY_BRIEF_MAX):
 
 # ── SGW-939: SIGNAL COVERAGE SWEEP + REPORT ────────────────────────────
 def _signal_checked_recently(biz):
-    """SGW-939: True when a business has FRESH (<= SIGNAL_RECHECK_DAYS) checks
-    for BOTH hiring and reviews. A check WITHOUT a timestamp is treated as
-    stale — we cannot verify when it happened, and the coverage report (which
-    requires *_checked_at) would otherwise show 0% forever for legacy entries
-    while the sweep never re-checks them. Re-checking stamps the timestamp."""
-    fresh = True
-    for key in ("hiring_checked_at", "review_checked_at"):
-        ts = biz.get(key)
-        if not ts:
-            return False  # never checked, or legacy checked without timestamp → needs re-check
-        try:
-            age = (datetime.now(timezone.utc) - datetime.fromisoformat(ts)).days
-        except ValueError:
-            return False
-        if age > SIGNAL_RECHECK_DAYS:
-            fresh = False
-    return fresh
+    """SGW-939: True when a business has FRESH checks for BOTH hiring and reviews."""
+    return _check_is_fresh(biz, "hiring") and _check_is_fresh(biz, "review")
 
 
 def signal_sweep_candidates(cache):
@@ -5317,6 +6416,7 @@ def signal_sweep_candidates(cache):
     Replaces the old 'top N by score only' selection which re-checked the
     same high-scorers every run and starved the rest."""
     candidates = []
+    retry_after = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
     for norm, biz in cache.get("businesses", {}).items():
         sq = biz.get("site_quality")
         # Only leads with a website check can carry signal evidence (T14 keeps
@@ -5329,24 +6429,31 @@ def signal_sweep_candidates(cache):
         # enterprises) are never owner-facing — re-checking their hiring/review
         # signals wastes sweep budget. research records stay eligible (the
         # website-check loop can promote them once contact is found).
-        if biz.get("eligibility_state") == "rejected":
+        if biz.get("eligibility_state") == "rejected" or biz.get("directory_record"):
             continue
-        never_h = not biz.get("hiring_checked")
-        never_r = not biz.get("review_checked")
-        stale_h = _signal_checked_recently(biz) is False and not never_h
-        stale_r = _signal_checked_recently(biz) is False and not never_r
-        if never_h and never_r:
-            priority = 0
-        elif never_h or never_r:
-            priority = 1
-        elif stale_h or stale_r:
-            priority = 2
-        else:
+        if _signal_checked_recently(biz):
             continue  # fresh on both — nothing to do
+        # 0 = neither ever checked, 1 = one of them, 2 = both done but stale
+        priority = bool(biz.get("hiring_checked")) + bool(biz.get("review_checked"))
+        if (biz.get("search_failed_at") or "") > retry_after:
+            priority += 10    # the search failed on it today: everyone else first
         score = biz.get("lead_score", {}).get("score", 0)
         candidates.append((priority, -score, norm, biz))
     candidates.sort(key=lambda x: (x[0], x[1]))
     return candidates
+
+
+def sweep_order(candidates):
+    """Every SIGNAL_STALE_EVERY-th place goes to an overdue re-check. Taking
+    never-checked firms strictly first starved re-checks for as long as discovery
+    kept adding names, so no evidence ever aged out."""
+    new = [c for c in candidates if c[0] % 10 < 2]
+    stale = [c for c in candidates if c[0] % 10 >= 2]
+    order = []
+    while new or stale:
+        take = stale if (len(order) + 1) % SIGNAL_STALE_EVERY == 0 else new
+        order.append((take or stale or new).pop(0))
+    return sorted(order, key=lambda c: c[0] >= 10)    # failed-today firms stay last
 
 
 # SGW-942 B1c: tokens that describe a TRADE or a legal form, not an identity.
@@ -5380,6 +6487,119 @@ TRADE_IDENTITY_STOPWORDS = {
     "health", "life", "home", "auto", "commercial", "personal", "general",
     "liability", "workers", "compensation", "medicare", "renters", "rental",
 }
+
+
+# ── ENTITY RESOLUTION (QC 2026-12-21, C4) ──────────────────────────────
+# Search results for "<name> reviews" are mostly about namesakes: the engine
+# told a Temecula fiduciary its customers complain, on the strength of Trust
+# Company of Oklahoma. Every stored review/hiring row carries an entity_match:
+#   strong  the business's own domain or phone, or its full distinctive name
+#           together with a place in our service area
+#   reject  about another state, country or out-of-area city, and no local one
+#   weak    anything else: kept and shown, never scored, never pitched
+IDENTITY_NOISE = GENERIC_NAME_TOKENS | TRADE_IDENTITY_STOPWORDS | {
+    w for c in LOCAL_CITIES for w in c.split()} | {
+    "pros", "pro", "best", "top", "care", "center", "custom", "design", "plus", "valley",
+    "inland", "empire", "socal", "southern", "north", "south", "east", "west", "county", "city",
+    "new", "all", "one", "first", "contractor", "contractors", "contracting", "construction",
+    "builders", "remodeling", "concrete", "fence", "fencing", "jobs", "careers", "now", "hiring",
+    "free", "estimate", "welcome", "near", "location", "excavation", "commercial", "residential",
+    "injury", "accident", "divorce", "bankruptcy", "criminal", "defense", "immigration", "planning",
+    "litigation", "trial", "probate", "payroll", "marketing", "charger", "installation",
+    "installers", "installer", "roof", "roofs", "windshield", "lawn", "garden", "patio",
+    "driveway", "driveways", "trimming", "leak", "detection", "heater", "panel", "panels",
+    "lighting", "manager", "managers", "properties", "rentals", "homes", "house", "owner",
+    "master", "check", "mobile", "estimates", "recruitment",
+}
+_OTHER_PLACE_RE = re.compile(
+    r"[a-z.],\s*(?:" + "|".join(US_STATES) + r")\b"
+    r"|(?:,\s*|\b(?:in|of|across)\s+)(?:" + "|".join(s.title() for s in US_STATES.values()) + r")\b"
+    r"|\b(?:Canada|United Kingdom|England|Scotland|Australia|New Zealand|Ireland|Spain|India"
+    r"|Philippines|South Africa|Nigeria)\b")
+
+
+def _squeeze(text):
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+def _name_words(text):
+    return re.findall(r"[a-z0-9]+", re.sub(r"['\u2019]", "", (text or "").lower()))
+
+
+def _names_business(biz, title, text):
+    """True when a row carries the business's full distinctive name."""
+    title_sq = _squeeze(title)
+    for d in biz.get("own_domains") or []:
+        stem = _squeeze(_strip_www(d).rsplit(".", 1)[0])
+        rest = stem
+        for w in sorted(IDENTITY_NOISE, key=len, reverse=True):
+            if len(w) > 3:
+                rest = rest.replace(w, "")
+        if len(stem) >= 8 and (title_sq.startswith(stem) or len(rest) >= 4 and stem in _squeeze(text)):
+            return True
+    name = _name_words(biz.get("name"))
+    tokens = [w for w in name if len(w) >= 3 and not w.isdigit() and w not in IDENTITY_NOISE]
+    words = _name_words(text)
+    if len(tokens) >= 2:
+        return set(tokens) <= set(words)
+    if tokens and len(tokens[0]) >= 5 and len(name) >= 2:
+        # one distinctive word is not a name: "Jensen Beach" is not Jensen
+        # Property Management, so its neighbour must be there too
+        return bool(set(zip(name, name[1:])) & {p for p in zip(words, words[1:]) if tokens[0] in p})
+    return not tokens and len("".join(name)) >= 12 and title_sq.startswith("".join(name))
+
+
+def _entity_match(biz, row):
+    """Is this search row about this business? 'strong' | 'weak' | 'reject'."""
+    url = urllib.parse.unquote_plus(str(row.get("url") or ""))
+    text = f"{row.get('title') or ''} {row.get('snippet') or row.get('content') or ''}"
+    domains = [_strip_www(d) for d in biz.get("own_domains") or [] if d]
+    if _evidence_source_kind(url, domains) == "own_site" or any(
+            re.search(rf"(?<![\w.-]){re.escape(d)}(?![\w-])", text, re.I) for d in domains):
+        return "strong"
+    phones = {re.sub(r"\D", "", p)[-10:] for p in biz.get("phones") or []}
+    if phones & {re.sub(r"\D", "", m)[-10:] for m in re.findall(r"\(?\d{3}\)?[\s.-]*\d{3}[\s.-]*\d{4}", text)}:
+        return "strong"
+    path = re.sub(r"[-_/+=&?]+", " ", url.split("//")[-1].partition("/")[2])
+    where = f"{text} . {path}"
+    local, foreign = _geo_mentions(where)
+    if local:
+        return "strong" if _names_business(biz, row.get("title"), f"{text} {url}") else "weak"
+    return "reject" if foreign or _OTHER_PLACE_RE.search(where) else "weak"
+
+
+def _strong_rows(biz, key):
+    """Rows of hiring_signals/review_signals that are really about this business."""
+    return [r for r in biz.get(key) or [] if isinstance(r, dict)
+            and (r.get("entity_match") or _entity_match(biz, r)) == "strong"]
+
+
+def _complaint_rows(biz):
+    return [r for r in _strong_rows(biz, "review_signals") if r.get("complaints")]
+
+
+def _hiring_facts(biz):
+    """(postings that are really this business's, any for an automatable role?)
+
+    A role found on the business's own careers page (check_website) is
+    first-party evidence and counts alongside the search rows."""
+    rows = _strong_rows(biz, "hiring_signals")
+    own = (biz.get("site_quality") or {}).get("own_site_hiring")
+    role = any(r.get("roles") or AUTOMATABLE_ROLE_RE.search(f"{r.get('title')} {r.get('snippet')}")
+               for r in rows)
+    return rows + ([own] if own else []), bool(role or own)
+
+
+def _stamp_entity_matches(biz):
+    """Re-derive entity_match and the two flags built on it (append-compatible)."""
+    for key in ("hiring_signals", "review_signals"):
+        for r in biz.get(key) or []:
+            if isinstance(r, dict):
+                r["entity_match"] = _entity_match(biz, r)
+    if "review_signals" in biz:
+        biz["review_negative"] = bool(_complaint_rows(biz))
+    if "hiring_signals" in biz:
+        biz["hiring_role_match"] = _hiring_facts(biz)[1]
 
 
 def _record_richness(biz):
@@ -5558,7 +6778,7 @@ def reverify_cached_contact_paths(cache, limit=20):
         if not domain:
             continue
         sq = run_collector("website_check", check_website, domain,
-                           rec.get("trade", ""))
+                           biz.get("trade", ""))
         if not isinstance(sq, dict) or sq.get("status") != "up" \
                 or sq.get("confidence") != "high":
             continue  # unreadable now → leave the record exactly as it was
@@ -5587,12 +6807,48 @@ def reverify_cached_contact_paths(cache, limit=20):
     return updated
 
 
+def backfill_sites(cache, limit):
+    """Re-read up to `limit` sites last read before the current audit rules.
+
+    Manual, opt-in (--backfill-sites N) and never part of a cron run. Order:
+    sites the old captcha rule called blocked, then firms freed from the old
+    directory flag, then the rest by score. A failed re-read never replaces a good
+    one. Checkpointed, and safe to stop and repeat until it reports 0 left."""
+    recent = (datetime.now(timezone.utc) - timedelta(days=NEGATIVE_SITE_COOLDOWN_DAYS)).isoformat()
+    todo = []
+    for biz in cache.get("businesses", {}).values():
+        sq = biz.get("site_quality") or {}
+        if (not sq or "block_rule" in sq or not biz.get("own_domains") or biz.get("_retired")
+                or biz.get("directory_record") or biz.get("eligibility_state") == "rejected"
+                or (biz.get("backfill_tried_at") or "") > recent):
+            continue
+        rank = 0 if sq.get("status") == "blocked" else 1 if biz.get("directory_cleared_at") else 2
+        todo.append((rank, -((biz.get("lead_score") or {}).get("score") or 0), biz))
+    todo.sort(key=lambda t: t[:2])
+    done = Counter()
+    for n, (_rank, _score, biz) in enumerate(todo[:max(0, limit)], 1):
+        was = biz["site_quality"].get("status")
+        sq = run_collector("website_check", check_website, biz["own_domains"][0], biz.get("trade", ""))
+        biz["backfill_tried_at"] = datetime.now(timezone.utc).isoformat()
+        if sq and (sq["status"] == "up" or was != "up"):
+            apply_site_read(biz, sq)
+            done[f"{was} -> {sq['status']}"] += 1
+        else:
+            done[f"{was} kept (re-read failed)"] += 1
+        if n % CHECKPOINT_EVERY == 0:
+            save_cache(cache)
+        time.sleep(1)       # be polite to small-business hosts
+    save_cache(cache)
+    log(f"Backfill: {dict(done)}; {max(0, len(todo) - limit)} left")
+    return done
+
+
 def generate_coverage_report(cache, out_path=None):
     """SGW-939: deterministic coverage report — what percentage of eligible
     prospects has fresh hiring/review evidence, and what's still missing.
-    Written to SIGNAL_COVERAGE_REPORT (or out_path when a run happens before
-    the crawl/save completes). Pure cache read; no network. Returns the dict."""
-    report_path = Path(os.path.expanduser(out_path or SIGNAL_COVERAGE_REPORT))
+    Pure cache read; no network. Returns the dict. Writes ONLY when out_path is
+    given: this used to default to the live report, so every offline check that
+    computed coverage silently replaced the production file."""
     bizs = cache.get("businesses", {})
     total = len(bizs)
     eligible = 0
@@ -5615,10 +6871,7 @@ def generate_coverage_report(cache, out_path=None):
         if biz.get("eligibility_state") == "rejected":
             continue
         eligible += 1
-        h = biz.get("hiring_checked") and biz.get("hiring_checked_at") and \
-            (datetime.now(timezone.utc) - datetime.fromisoformat(biz["hiring_checked_at"])).days <= SIGNAL_RECHECK_DAYS
-        r = biz.get("review_checked") and biz.get("review_checked_at") and \
-            (datetime.now(timezone.utc) - datetime.fromisoformat(biz["review_checked_at"])).days <= SIGNAL_RECHECK_DAYS
+        h, r = _check_is_fresh(biz, "hiring"), _check_is_fresh(biz, "review")
         if not biz.get("hiring_checked") or not biz.get("review_checked"):
             never_checked += 1
         if h:
@@ -5644,14 +6897,156 @@ def generate_coverage_report(cache, out_path=None):
         "warm_eligible": warm_eligible,
         "warm_fresh": warm_fresh,
     }
-    try:
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(report_path, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
-    except OSError as e:
-        log(f"coverage report write failed: {e}")
+    if out_path:
+        try:
+            _atomic_write_json(Path(os.path.expanduser(str(out_path))), report)
+        except OSError as e:
+            log(f"coverage report write failed: {e}")
     log(f"coverage: {fresh_both}/{eligible} eligible ({pct_both}%) fresh on both — target {SIGNAL_COVERAGE_TARGET}%")
     return report
+
+
+def _sighting_index(cache):
+    """Lookup of already-known URLs and own domains -> cache key."""
+    index = {"url": {}, "domain": {}}
+    for key, biz in cache.get("businesses", {}).items():
+        # a merged-away duplicate points at the record that absorbed it
+        target = (biz.get("_retired") or {}).get("merged_into") or key
+        if target not in cache["businesses"]:
+            target = key
+        if biz.get("url"):
+            index["url"].setdefault(biz["url"], target)
+        for d in biz.get("own_domains") or []:
+            index["domain"].setdefault(d, target)
+    return index
+
+
+def ingest_search_result(cache, r, trade, now, index):
+    """Turn one discovery result into a new or updated cache record.
+
+    C1: a repeat sighting refreshes `last_seen` BEFORE any name/title filter
+    runs. The old loop skipped every known URL outright, so a business that kept
+    showing up in search still aged out of the cache as if it had vanished."""
+    url = r.get("url", "")
+    title = r.get("title", "")
+    snippet = r.get("content", "")
+    if is_aggregator(title, url):
+        return
+    urlkey = re.sub(r'https?://(www\.)?', '', url.lower()).rstrip('/')
+    domain = urlkey.split('/')[0]
+    # SGW-938 B2: boundary match, not substring — 'prfamilylawyers.com'
+    # must be treated as its own domain, not an aggregator echo.
+    is_own_site = not _is_aggregator_domain(domain)
+    known = index["url"].get(urlkey) or (index["domain"].get(domain) if is_own_site else None)
+    if known in cache["businesses"]:
+        cache["businesses"][known]["last_seen"] = now.isoformat()
+    if urlkey in index["url"]:
+        return
+    name = clean_name(title)
+    if len(name) < 3:
+        return
+    # SGW-864: directory/SEO records never enter the cache as businesses
+    if _is_directory_record(url, name):
+        return
+    # SGW-864/865: out-of-geography records (e.g. a Campbell CA firm
+    # surfacing in a Murrieta query) never enter the cache either
+    if _mentions_out_of_area(name + " " + url):
+        return
+    # SGW-864 round 2: generic SEO titles on real own-site pages
+    # ("Contact Us", "Temecula CPA, CPA") get re-keyed to the domain
+    # brand — real firms keep their identity, junk names get fixed.
+    if _is_generic_name(name):
+        brand = _domain_brand_name(domain)
+        if brand:
+            name = brand
+    phones = extract_phones(title + " " + snippet)
+
+    # SGW-941: eligibility gate at ingest — rejected entities
+    # (government, locator/job subdomains, national enterprise
+    # branches, directory/SEO listings) NEVER enter the cache.
+    # Research/eligible records are stored with their state; the
+    # load-time sweep re-assesses after the website check merges
+    # phones, promoting eligible records on the next run.
+    _elig_state, _elig_reason = assess_eligibility(
+        url, name, trade, phones, [domain] if is_own_site else [])
+    if _elig_state == "rejected":
+        log(f"  eligibility rejected at ingest ({_elig_reason}): {name}")
+        return
+
+    # Fix 2: dedup by domain — find existing entry with same domain
+    # T11: no-domain businesses get a hash suffix so distinct firms with similar names don't collide
+    norm = known or (re.sub(r'[^a-z0-9]', '', name.lower())[:20]
+                     + ("" if is_own_site else f"-{abs(hash(name)) % 1000}"))
+    index["url"][urlkey] = norm
+    if is_own_site:
+        index["domain"].setdefault(domain, norm)
+
+    if norm in cache["businesses"]:
+        b = cache["businesses"][norm]
+        b["last_seen"] = now.isoformat()
+        if is_own_site and domain not in b.get("own_domains", []):
+            b["own_domains"].append(domain)
+            b["has_own_site"] = True
+        if not is_own_site and domain not in b.get("dir_domains", []):
+            b["dir_domains"].append(domain)
+        for p in phones:
+            if p not in b.get("phones", []):
+                b["phones"].append(p)
+        if snippet and len(snippet) > len(b.get("snippet", "")):
+            b["snippet"] = snippet[:200]
+    else:
+        cache["businesses"][norm] = {
+            "name": name, "trade": trade, "phones": phones,
+            "snippet": snippet[:200], "has_own_site": is_own_site,
+            "own_domains": [domain] if is_own_site else [],
+            "dir_domains": [] if is_own_site else [domain],
+            "first_seen": now.isoformat(), "last_seen": now.isoformat(),
+            "url": urlkey, "site_quality": None,
+            "eligibility_state": _elig_state, "eligibility_reason": _elig_reason,
+        }
+
+
+def apply_site_read(biz, sq):
+    """Store one check_website() result on a record: contact paths, score and
+    eligibility. Shared by the crawl loop and --backfill-sites."""
+    biz["site_quality"] = sq
+    # Merge phones found on the website into the business entry
+    # SGW-942 B1b: a successful own-site read is AUTHORITATIVE. The old
+    # code only ever appended, so a number extracted from search-result
+    # snippets (or from framework identifiers) stayed on the record
+    # forever even after the real site was read. When the site read is
+    # high-confidence, own-site numbers replace the list; the superseded
+    # values are preserved as evidence, not silently dropped.
+    if sq.get("status") == "up" and sq.get("confidence") == "high" and sq.get("phones"):
+        _prior = list(biz.get("phones") or [])
+        _own = list(sq["phones"])
+        if _prior and sorted(_prior) != sorted(_own):
+            biz["phones_superseded"] = _prior
+        biz["phones"] = _own
+    elif sq.get("phones"):
+        for p in sq["phones"]:
+            if p not in biz.get("phones", []):
+                biz.setdefault("phones", []).append(p)
+    # Phase 3: Merge emails found on the website into the business entry
+    if sq.get("emails"):
+        existing_emails = biz.get("emails", [])
+        for e in sq["emails"]:
+            if e not in existing_emails:
+                existing_emails.append(e)
+        biz["emails"] = existing_emails
+    # Compute lead qualification score
+    biz["lead_score"] = qualify_lead(biz, sq)
+    # SGW-941: re-assess eligibility now that the website check merged
+    # phones/emails — a research record without contact at ingest can
+    # become eligible once the site yields a contact path. The score is
+    # recomputed only when the record is eligible; otherwise the next
+    # load-time sweep routes it correctly.
+    if biz.get("eligibility_state") == "research":
+        _state, _reason = _assess_record(biz)
+        biz["eligibility_state"] = _state
+        biz["eligibility_reason"] = _reason
+        if _state == "eligible":
+            biz["lead_score"] = qualify_lead(biz, sq)
 
 
 def main():
@@ -5670,9 +7065,11 @@ def main():
                         help="SGW-938 B6: run the scoring/identity self-test and exit "
                              "(no crawl, no network). Exit code 0 = all assertions pass.")
     parser.add_argument("--coverage", action="store_true",
-                        help="SGW-939: write the signal-coverage report from cache and exit "
-                             "(no crawl, no network). Shows what %% of eligible prospects "
-                             "have fresh hiring/review evidence.")
+                        help="SGW-939: print the signal-coverage report from cache and exit "
+                             "(no crawl, no network, no file unless --coverage-out). Shows what "
+                             "%% of eligible prospects have fresh hiring/review evidence.")
+    parser.add_argument("--coverage-out", metavar="PATH",
+                        help="With --coverage: also write the report JSON to PATH.")
     parser.add_argument("--disable-collector", action="append", default=[],
                         help="Disable a collector by name (crawl_search, website_check, "
                              "hiring_signals, review_signals, buying_signals). Repeatable. "
@@ -5700,7 +7097,18 @@ def main():
                              "site_quality was scored by the pre-fix phone "
                              "extractor, and re-derive their contact paths from "
                              "the live page. Bounded, network-using, idempotent.")
+    parser.add_argument("--backfill-sites", type=int, default=0, metavar="N",
+                        help="Re-read up to N sites last read before the current audit "
+                             "rules (previously blocked ones first) and save. Manual, "
+                             "network-using, not for cron; repeat until 0 are left.")
+    parser.add_argument("--deadline-seconds", type=float, default=_default_deadline_seconds(),
+                        help=f"Soft deadline for a crawl run (default {DEFAULT_DEADLINE_SECONDS:.0f}, "
+                             f"env {DEADLINE_ENV}; 0 disables). Past it no new work starts: "
+                             "the run saves, reports and exits 0 before the 420 s cron kill.")
     args = parser.parse_args()
+    global _DEADLINE
+    started = time.monotonic()
+    _DEADLINE = None
 
     # SGW-938 B6: self-check mode — the previously-dead _test_qualify_lead()
     # is now a supported entry point for the repo verification command.
@@ -5722,10 +7130,14 @@ def main():
         log(f"Contact-path re-verification: {changed} records updated")
         sys.exit(0)
 
+    if args.backfill_sites:
+        backfill_sites(load_cache(), args.backfill_sites)
+        sys.exit(0)
+
     # SGW-939: coverage report from cache only — no crawl, no network.
     if args.coverage:
         cache = load_cache()
-        report = generate_coverage_report(cache)
+        report = generate_coverage_report(cache, out_path=args.coverage_out)
         print(f"Coverage report: {json.dumps(report, indent=2)}")
         sys.exit(0)
 
@@ -5779,6 +7191,9 @@ def main():
             send_report(cache, args.zip, now, prev_run=prev_run)
         sys.exit(0)
 
+    if args.deadline_seconds > 0:
+        _DEADLINE = started + args.deadline_seconds
+
     # ── PICK NEXT QUERY GROUP ──
     group_idx = args.group if args.group is not None else (cache.get("last_group", -1) + 1) % len(TRADE_GROUPS)
     group = TRADE_GROUPS[group_idx]
@@ -5786,7 +7201,7 @@ def main():
 
     # ── CRAWL: FIND BUSINESSES ──
     searx_ok = searx_empty = 0
-    seen_urls = set(b.get("url", "") for b in cache.get("businesses", {}).values())
+    index = _sighting_index(cache)
     checks_done = 0
 
     log("Crawling businesses...")
@@ -5794,97 +7209,26 @@ def main():
         if trade.startswith("_"):
             continue
         for q in queries:
+            if _out_of_time():
+                break
             results = run_collector("crawl_search", searx_search, q, limit=15, delay=args.delay)
             if not results:
                 searx_empty += 1
                 log(f"  Empty: {q}")
-                time.sleep(args.delay)
+                _nap(args.delay)
                 continue
             searx_ok += 1
             log(f"  Got {len(results)} results: {q}")
 
             for r in results:
-                url = r.get("url", "")
-                title = r.get("title", "")
-                snippet = r.get("content", "")
-                if is_aggregator(title, url):
-                    continue
-                name = clean_name(title)
-                if len(name) < 3:
-                    continue
-                # SGW-864: directory/SEO records never enter the cache as businesses
-                if _is_directory_record(url, name):
-                    continue
-                # SGW-864/865: out-of-geography records (e.g. a Campbell CA firm
-                # surfacing in a Murrieta query) never enter the cache either
-                if _mentions_out_of_area(name + " " + url):
-                    continue
-                # SGW-864 round 2: generic SEO titles on real own-site pages
-                # ("Contact Us", "Temecula CPA, CPA") get re-keyed to the domain
-                # brand — real firms keep their identity, junk names get fixed.
-                if _is_generic_name(name):
-                    domain0 = re.sub(r'https?://(www\.)?', '', url.lower()).split('/')[0]
-                    brand = _domain_brand_name(domain0)
-                    if brand:
-                        name = brand
-                urlkey = re.sub(r'https?://(www\.)?', '', url.lower()).rstrip('/')
-                if urlkey in seen_urls:
-                    continue
-                seen_urls.add(urlkey)
+                ingest_search_result(cache, r, trade, now, index)
+            _nap(args.delay)
 
-                phones = extract_phones(title + " " + snippet)
-                domain = re.sub(r'https?://(www\.)?', '', url.lower()).split('/')[0]
-                # SGW-938 B2: boundary match, not substring — 'prfamilylawyers.com'
-                # must be treated as its own domain, not an aggregator echo.
-                is_own_site = not _is_aggregator_domain(domain)
-
-                # SGW-941: eligibility gate at ingest — rejected entities
-                # (government, locator/job subdomains, national enterprise
-                # branches, directory/SEO listings) NEVER enter the cache.
-                # Research/eligible records are stored with their state; the
-                # load-time sweep re-assesses after the website check merges
-                # phones, promoting eligible records on the next run.
-                _elig_state, _elig_reason = assess_eligibility(
-                    url, name, trade, phones, [domain] if is_own_site else [])
-                if _elig_state == "rejected":
-                    log(f"  eligibility rejected at ingest ({_elig_reason}): {name}")
-                    continue
-
-                # Fix 2: dedup by domain — find existing entry with same domain
-                existing_norm = None
-                if is_own_site:
-                    for en, eb in cache["businesses"].items():
-                        if domain in eb.get("own_domains", []):
-                            existing_norm = en
-                            break
-                # T11: no-domain businesses get a hash suffix so distinct firms with similar names don't collide
-                norm = existing_norm or (re.sub(r'[^a-z0-9]', '', name.lower())[:20]
-                                         + ("" if is_own_site else f"-{abs(hash(name)) % 1000}"))
-
-                if norm in cache["businesses"]:
-                    b = cache["businesses"][norm]
-                    b["last_seen"] = now.isoformat()
-                    if is_own_site and domain not in b.get("own_domains", []):
-                        b["own_domains"].append(domain)
-                        b["has_own_site"] = True
-                    if not is_own_site and domain not in b.get("dir_domains", []):
-                        b["dir_domains"].append(domain)
-                    for p in phones:
-                        if p not in b.get("phones", []):
-                            b["phones"].append(p)
-                    if snippet and len(snippet) > len(b.get("snippet", "")):
-                        b["snippet"] = snippet[:200]
-                else:
-                    cache["businesses"][norm] = {
-                        "name": name, "trade": trade, "phones": phones,
-                        "snippet": snippet[:200], "has_own_site": is_own_site,
-                        "own_domains": [domain] if is_own_site else [],
-                        "dir_domains": [] if is_own_site else [domain],
-                        "first_seen": now.isoformat(), "last_seen": now.isoformat(),
-                        "url": urlkey, "site_quality": None,
-                        "eligibility_state": _elig_state, "eligibility_reason": _elig_reason,
-                    }
-            time.sleep(args.delay)
+    # C1: persist discovery and advance the rotation NOW. Both used to be saved
+    # only at the very end, so a run killed by the cron cap lost its finds and
+    # the next run repeated the same trade group (streaks of 18).
+    cache["last_group"] = group_idx
+    save_cache(cache)
 
     # ── CHECK WEBSITES ──
     log("Checking websites...")
@@ -5893,8 +7237,11 @@ def main():
     for norm, biz in cache["businesses"].items():
         if not biz["has_own_site"] or not biz.get("own_domains"):
             continue
-        if checks_done >= args.max_checks:
-            continue
+        if checks_done >= args.max_checks or not collector_enabled("website_check"):
+            break
+        if _out_of_time():
+            log("Soft deadline reached during website checks")
+            break
         domain = biz["own_domains"][0]
         if domain in checked_domains:
             continue
@@ -5921,54 +7268,18 @@ def main():
             except (TypeError, ValueError):
                 pass
         neg_checks_done += 1
-        biz["site_quality"] = run_collector("website_check", check_website, domain,
-                                            biz.get("trade", ""))
-        sq = biz["site_quality"]
+        sq = run_collector("website_check", check_website, domain, biz.get("trade", ""))
         if sq is None:
-            sq = {"status": "unknown", "confidence": "low", "automation_gaps": [], "emails": []}
-            biz["site_quality"] = sq
-        # Merge phones found on the website into the business entry
-        # SGW-942 B1b: a successful own-site read is AUTHORITATIVE. The old
-        # code only ever appended, so a number extracted from search-result
-        # snippets (or from framework identifiers) stayed on the record
-        # forever even after the real site was read. When the site read is
-        # high-confidence, own-site numbers replace the list; the superseded
-        # values are preserved as evidence, not silently dropped.
-        if sq and sq.get("status") == "up" and sq.get("confidence") == "high" and sq.get("phones"):
-            _prior = list(biz.get("phones") or [])
-            _own = list(sq["phones"])
-            if _prior and sorted(_prior) != sorted(_own):
-                biz["phones_superseded"] = _prior
-            biz["phones"] = _own
-        elif sq and sq.get("phones"):
-            for p in sq["phones"]:
-                if p not in biz.get("phones", []):
-                    biz.setdefault("phones", []).append(p)
-        # Phase 3: Merge emails found on the website into the business entry
-        if sq and sq.get("emails"):
-            existing_emails = biz.get("emails", [])
-            for e in sq["emails"]:
-                if e not in existing_emails:
-                    existing_emails.append(e)
-            biz["emails"] = existing_emails
-        # Compute lead qualification score
-        biz["lead_score"] = qualify_lead(biz, sq)
-        # SGW-941: re-assess eligibility now that the website check merged
-        # phones/emails — a research record without contact at ingest can
-        # become eligible once the site yields a contact path. The score is
-        # recomputed only when the record is eligible; otherwise the next
-        # load-time sweep routes it correctly.
-        if biz.get("eligibility_state") == "research":
-            _state, _reason = assess_eligibility(
-                biz.get("url", "") or (biz.get("own_domains") or [""])[0],
-                biz.get("name", ""), biz.get("trade", ""),
-                biz.get("phones", []), biz.get("own_domains", []))
-            biz["eligibility_state"] = _state
-            biz["eligibility_reason"] = _reason
-            if _state == "eligible":
-                biz["lead_score"] = qualify_lead(biz, sq)
+            if _out_of_time():
+                break    # WE stopped the read; that says nothing about the site
+            # Dated like any other negative read, so the cooldown applies.
+            # Undated, a dead host was retried every run at up to 120 s each.
+            sq = _base_result("unknown", "low", ["timed out — can't verify"])
+        apply_site_read(biz, sq)
         checks_done += 1
-        time.sleep(0.5)
+        if checks_done % CHECKPOINT_EVERY == 0:
+            save_cache(cache)
+        _nap(0.5)
 
     log(f"Websites checked: {checks_done}")
 
@@ -5982,31 +7293,31 @@ def main():
     candidates = signal_sweep_candidates(cache)
     log(f"Signal sweep: {len(candidates)} candidates need fresh checks "
         f"(processing up to {SIGNAL_SWEEP_LIMIT} this run)")
-    signal_checks = 0
-    for _prio, _neg_score, norm, biz in candidates[:SIGNAL_SWEEP_LIMIT]:
-        if signal_checks >= SIGNAL_SWEEP_LIMIT:
-            break
-        biz_name = biz.get("name", "")
-        if not biz.get("hiring_checked") and len(biz_name) >= 3:
-            log(f"  Hiring signals: {biz_name}")
-            run_collector("hiring_signals", search_hiring_signals, biz_name, norm, cache)
+    signal_checks = failures = 0
+    searches = (("hiring", search_hiring_signals), ("review", search_review_signals))
+    for _prio, _neg_score, norm, biz in sweep_order(candidates)[:SIGNAL_SWEEP_LIMIT]:
+        for kind, search in searches:
+            if (signal_checks >= SIGNAL_SWEEP_LIMIT or failures >= SIGNAL_MAX_FAILURES
+                    or _out_of_time()):
+                break
+            if _check_is_fresh(biz, kind) or not collector_enabled(f"{kind}_signals"):
+                continue
+            log(f"  {kind.capitalize()} signals: {biz['name']}")
+            found = run_collector(f"{kind}_signals", search, biz["name"], norm, cache)
+            failures = failures + 1 if found is None else 0
             signal_checks += 1
-            time.sleep(6)
-        if signal_checks >= SIGNAL_SWEEP_LIMIT:
-            break
-        if not biz.get("review_checked") and len(biz_name) >= 3:
-            log(f"  Review signals: {biz_name}")
-            run_collector("review_signals", search_review_signals, biz_name, norm, cache)
-            signal_checks += 1
-            time.sleep(6)
+            _nap(6)
         # Recompute lead score with new signals
         biz["lead_score"] = qualify_lead(biz, biz.get("site_quality"))
+        if failures >= SIGNAL_MAX_FAILURES:
+            log("Signal sweep stopped: search is failing — firms left unchecked and due")
+            break
 
     if signal_checks:
         log(f"Signal checks done: {signal_checks}")
 
     # ── BUYING SIGNALS ──
-    if group.get("_signals"):
+    if group.get("_signals") and not _out_of_time():
         log("Searching buying signals...")
         signal_queries = [
             "site:reddit.com Murrieta contractor recommend",
@@ -6018,6 +7329,8 @@ def main():
         all_seen |= set(g.get("url", "") for g in cache.get("fb_groups", []))
 
         for q in signal_queries:
+            if _out_of_time():
+                break
             results = run_collector("buying_signals", searx_search, q, limit=8, delay=args.delay)
             for r in results or []:
                 url = r.get("url", "")
@@ -6047,10 +7360,12 @@ def main():
                         "title": title[:70], "snippet": snippet[:150],
                         "source": source, "url": key, "date": now.isoformat(),
                     })
-            time.sleep(args.delay)
+            _nap(args.delay)
+
+    if _out_of_time():
+        log("Soft deadline reached — saving and reporting what is done")
 
     # ── SAVE CACHE + BACKUP ──
-    cache["last_group"] = group_idx
     cache["runs"] = cache.get("runs", 0) + 1
     cache["last_run"] = now.isoformat()
     save_cache(cache)
@@ -6062,7 +7377,7 @@ def main():
     # SGW-939: post-run coverage snapshot — always written so the deterministic
     # coverage trend is queryable without a separate invocation.
     try:
-        generate_coverage_report(cache)
+        generate_coverage_report(cache, out_path=REPORT_DIR / SIGNAL_COVERAGE_REPORT)
     except Exception as e:  # noqa: BLE001 — reporting must never kill the run
         log(f"coverage report failed: {e}")
 

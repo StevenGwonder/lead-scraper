@@ -1,7 +1,7 @@
 # Obsidian NWP CRM sync pipeline
 
-`crm/crm_sync.py` is a byte-identical repo copy of the live importer at
-`~/.hermes/scripts/crm_sync.py`. It merges eligible Warm/Hot leads from the
+`crm/crm_sync.py` is the reviewed source of the live importer at
+`~/.hermes/scripts/crm_sync.py`; after a change is merged, copy it there. It merges eligible Warm/Hot leads from the
 lead-scraper cache into Obsidian lead notes (one note per lead).
 
 **Do not run `crm_sync.py` from a checkout** — it writes the live Obsidian
@@ -39,7 +39,7 @@ Stages: `New` > `Contacted` > `Replied` > `Fit Call booked` > `Fit Call done`
 The importer never overwrites keys it does not own or any prose outside the
 Evidence block. On updates it replaces only the block delimited by
 `<!-- nwp:evidence:start -->` / `<!-- nwp:evidence:end -->` (a `json` fence of
-the full cache record).
+the cache record without the compressed page text).
 
 ## Rules
 
