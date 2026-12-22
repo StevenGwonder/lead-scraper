@@ -33,7 +33,7 @@ REPORT_DIR = Path(os.path.expanduser("~/.hermes/scripts/reports"))
 # actual HTML file attachment is sent HERE via `hermes send`, which DOES
 # process MEDIA: tags. Keep this one target — the README previously claimed a
 # different chat (-5131689526) which was stale.
-REPORT_TARGET = "telegram:-1003913783231:11"
+REPORT_TARGET = "telegram:-1003876796934:187"
 
 # ── NOT REAL BUSINESSES ──
 AGGREGATOR_DOMAINS = {
@@ -1682,6 +1682,8 @@ FETCH_BUDGET = 400000        # bytes read per page. Was 150000 — raised by
                              # and then reporting "not there" is the exact
                              # mistake AGENTS.md §1b forbids.
 MAX_FETCHES = 4              # distinct URL fetches per business (candidates + subpages)
+NEGATIVE_SITE_COOLDOWN_DAYS = 7   # t_f8246d34: cool down blocked/unknown/down site results
+NEGATIVE_SITE_RECHECK_LIMIT = 3   # t_f8246d34: max negative-site re-checks per run (protects the cron cap)
 MAX_SUBPAGE_FETCHES = 2      # how many /contact + /about pages to pull in
 # T17: SPA bootstrap markers. A near-empty page carrying one of these is a
 # JS-rendered shell we couldn't read — UNKNOWN, not a thin/dead site.
@@ -1817,6 +1819,11 @@ def parse_jsonld(html):
         if isinstance(addr, dict):
             parts = [addr.get(k, "") for k in
                      ("streetAddress", "addressLocality", "addressRegion", "postalCode")]
+            # schema.org allows nested objects here (e.g. postalCode as a dict);
+            # coerce to text so str.join never sees a non-str.
+            parts = [p if isinstance(p, str) else
+                     str(p.get("value") or p.get("name") or "")
+                     if isinstance(p, dict) else "" for p in parts]
             out["address"] = out["address"] or ", ".join(p for p in parts if p)
         elif isinstance(addr, str):
             out["address"] = out["address"] or addr
@@ -5882,17 +5889,38 @@ def main():
     # ── CHECK WEBSITES ──
     log("Checking websites...")
     checked_domains = set()
+    neg_checks_done = 0
     for norm, biz in cache["businesses"].items():
         if not biz["has_own_site"] or not biz.get("own_domains"):
             continue
-        if biz.get("site_quality") and checks_done >= args.max_checks:
+        if checks_done >= args.max_checks:
             continue
         domain = biz["own_domains"][0]
         if domain in checked_domains:
             continue
         checked_domains.add(domain)
-        if biz.get("site_quality") and biz["site_quality"].get("website_score", -2) >= 0:
-            continue  # Already successfully checked
+        _sq = biz.get("site_quality")
+        if _sq:
+            _ws = _sq.get("website_score", -2)
+            if _ws is None:
+                _ws = -2
+            if _ws >= 0:
+                continue  # Already successfully checked
+            # t_f8246d34: blocked/unknown/down sites used to spend the whole
+            # --max-checks budget on every run. Cool a negative result down and
+            # cap negative re-checks per run so the job stays under its cron cap.
+            if neg_checks_done >= NEGATIVE_SITE_RECHECK_LIMIT:
+                continue
+            _obs = _sq.get("observed_at") or ""
+            try:
+                _obs_dt = datetime.fromisoformat(_obs)
+                if _obs_dt.tzinfo is None:
+                    _obs_dt = _obs_dt.replace(tzinfo=timezone.utc)
+                if (datetime.now(timezone.utc) - _obs_dt) < timedelta(days=NEGATIVE_SITE_COOLDOWN_DAYS):
+                    continue  # Negative result within cooldown window
+            except (TypeError, ValueError):
+                pass
+        neg_checks_done += 1
         biz["site_quality"] = run_collector("website_check", check_website, domain,
                                             biz.get("trade", ""))
         sq = biz["site_quality"]
