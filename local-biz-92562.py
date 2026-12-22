@@ -1763,6 +1763,34 @@ JS_SHELL_MARKERS = (
 )
 
 
+# Bot/WAF interstitials. Text that only a challenge page carries blocks at once.
+CHALLENGE_MARKERS = (
+    "sgcaptcha", "cf-browser-verification", "cf-challenge", "checking your browser",
+    "just a moment", "attention required", "ddos protection", "access denied",
+    "enable javascript and cookies",
+)
+# These also sit on ordinary pages (a reCAPTCHA on the contact form, a
+# /.well-known/ link), so they only mean "blocked" on a page with nothing on it.
+SHELL_ONLY_MARKERS = ("/.well-known/", "captcha")
+SHELL_MAX_BYTES = 600
+SHELL_MAX_WORDS = 30
+
+
+def _block_rule(html_lower, words):
+    """Name of the rule that says this page is a bot challenge, or ''."""
+    for m in CHALLENGE_MARKERS:
+        if m in html_lower:
+            return f"challenge:{m}"
+    if len(html_lower) < SHELL_MAX_BYTES or words < SHELL_MAX_WORDS:
+        for m in SHELL_ONLY_MARKERS:
+            if m in html_lower:
+                return f"shell:{m}"
+    # A meta-refresh with a near-empty body is an interstitial whoever serves it.
+    if len(html_lower) < SHELL_MAX_BYTES and re.search(r'http-equiv=["\']refresh', html_lower):
+        return "shell:meta-refresh"
+    return ""
+
+
 def _may_assert_gap(truncated, found_markers):
     """SGW-943: the PRESENT/ABSENT/UNKNOWN rule for tool detection, expressed
     once so the gap logic and its fixtures share one definition.
@@ -2044,7 +2072,12 @@ def _base_result(status, confidence, gaps):
             "has_crm": [], "has_analytics": [], "has_marketing_tools": [],
             "has_booking_system": [], "emails": [],
             "has_outdated_email": False, "has_fax": False, "socials": [],
+            "block_rule": "",
             "observed_at": datetime.now(timezone.utc).isoformat()}
+
+
+def _blocked_result(rule):
+    return {**_base_result("blocked", "low", ["bot-protected — can't verify"]), "block_rule": rule}
 
 
 def _find_careers_link(html, base_url, base_domain):
@@ -2176,7 +2209,7 @@ def check_website(domain, trade=""):
 
     if page is None:
         if blocked:
-            return _base_result("blocked", "low", ["bot-protected — can't verify"])
+            return _blocked_result("http-403")
         if http_err:
             return _base_result("unknown", "low", [f"HTTP {http_err} — can't verify"])
         return _base_result("unknown", "low", ["unreachable — couldn't connect"])
@@ -2189,23 +2222,15 @@ def check_website(domain, trade=""):
     # uses to decide whether it may claim "no CRM" / "no analytics" at all.
     page_truncated = bool(page.get("truncated"))
 
-    # Bot/WAF interstitials. A sweep hit these live sites at speed and each
-    # answered HTTP 202 with a ~169-byte shell containing only a meta-refresh to
-    # /.well-known/sgcaptcha/ — SiteGround's challenge. The shell is under the
-    # near-empty threshold below, so it was classified "down" and destroyed 14
-    # valid records' scores (Amante 37->3, Elite Tax 39->17). A challenge page
-    # means WE were refused, not that the site is dead: that is UNKNOWN.
-    if any(m in html_lower for m in ("cf-browser-verification", "checking your browser", "cf-challenge")):
-        return _base_result("blocked", "low", ["bot-protected — can't verify"])
-    if any(m in html_lower for m in ("sgcaptcha", "/.well-known/", "captcha",
-                                     "just a moment", "attention required",
-                                     "ddos protection", "access denied",
-                                     "enable javascript and cookies")):
-        return _base_result("blocked", "low", ["bot-protected — can't verify"])
-    # A meta-refresh with a near-empty body is always an interstitial, never a
-    # real page, regardless of which vendor serves it.
-    if len(html_lower) < 600 and re.search(r'http-equiv=["\']refresh', html_lower):
-        return _base_result("blocked", "low", ["bot-protected — can't verify"])
+    # Bot/WAF interstitials: a challenge page means WE were refused, not that the
+    # site is dead — that is UNKNOWN, and the rule that fired is recorded.
+    rule = _block_rule(html_lower, home["words"])
+    if rule == "shell:captcha" and page_truncated:
+        # Heavy site builders (Wix) put >400 KB of head before <body>: the page
+        # is not a challenge, our read just stopped before its text. UNKNOWN.
+        return _base_result("unknown", "low", ["page text starts past the read limit — couldn't read content"])
+    if rule:
+        return _blocked_result(rule)
 
     # Near-empty page we *connected* to = genuinely dead/parked (T14 reserves
     # "down"). SGW: this must NOT fire on a WAF shell — handled above.
@@ -2371,6 +2396,7 @@ def check_website(domain, trade=""):
             "has_booking_system": booking_tools, "emails": emails[:5],
             "has_outdated_email": has_outdated_email, "has_fax": has_fax,
             "socials": socials[:6],
+            "block_rule": "",
             "observed_at": datetime.now(timezone.utc).isoformat()}
 
 
@@ -4241,10 +4267,11 @@ def _test_qc_fixes():
     """Regression fixtures for the 2026-12-21 QC audit. Offline: no network, no
     live files. One function per change so a failure names what broke."""
     _test_c1_retention_and_cache_safety()
+    _test_c2_block_rules()
     _test_c3_visible_text()
 
 
-def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", **subpages):
+def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", truncated=False, **subpages):
     """check_website() with the network replaced by {path: html} pages."""
     import unittest.mock as mock
 
@@ -4253,12 +4280,31 @@ def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", **subpa
         html = subpages.get(path) if path else home
         if html is None:
             return {"ok": False, "reason": "http", "code": 404}
-        return {"ok": True, "html": html, "final_url": f"https://{host}/{path}", "truncated": False}
+        return {"ok": True, "html": html, "final_url": f"https://{host}/{path}", "truncated": truncated}
     with mock.patch.dict(globals(), {"_fetch_html": fetch}):
         return check_website(host, trade)
 
 
 _FILLER = "<p>" + "We repair pipes and drains for homes in the valley. " * 30 + "</p>"
+
+
+def _test_c2_block_rules():
+    def got(html):
+        sq = _read_fake_site(html)
+        return sq["status"], sq["block_rule"]
+    recaptcha = '<script src="https://www.google.com/recaptcha/api.js"></script><div class="g-recaptcha"></div>'
+    assert got(_FILLER + recaptcha) == ("up", ""), "C2 fail: a contact-form reCAPTCHA blocked a real page"
+    assert got(_FILLER + '<a href="/.well-known/security.txt">x</a>') == ("up", "")
+    shell = ('<html><head><link rel="icon" href="data:;"><meta http-equiv="refresh" content="0;'
+             '/.well-known/sgcaptcha/?r=%2F&y=ipr:1.2.3.4:1.5"></meta></head></html>')
+    assert got(shell) == ("blocked", "challenge:sgcaptcha"), f"C2 fail: SiteGround shell {got(shell)}"
+    cf = "<title>Just a moment...</title>" + "<script>/*" + "x" * 4000 + "*/</script>"
+    assert got(cf) == ("blocked", "challenge:just a moment"), "C2 fail: Cloudflare challenge"
+    assert got("<div id='captcha'>Are you human?</div>" + "<script>/*" + "x" * 4000 + "*/</script>") \
+        == ("blocked", "shell:captcha"), "C2 fail: captcha-only page"
+    cut = _read_fake_site("<script>/*captcha" + "x" * 4000 + "*/</script>", truncated=True)
+    assert (cut["status"], cut["block_rule"]) == ("unknown", ""), "C2 fail: cut-off read called blocked"
+    assert got('<meta http-equiv="refresh" content="0;url=/x">') == ("blocked", "shell:meta-refresh")
 
 
 def _test_c3_visible_text():
