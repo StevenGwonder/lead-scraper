@@ -434,7 +434,7 @@ def _address_verdict(loc):
     A published address is an observation, so any other California city is out
     of area. No city, or no readable one, is '' — unknown, never a negative."""
     loc = loc or {}
-    city = " ".join(re.split(r"[\s-]+", str(loc.get("city") or "").strip().lower()))
+    city = " ".join(re.split(r"[\s-]+", str(loc.get("city") or "").split(",")[0].strip().lower()))
     state = str(loc.get("state") or "").strip().lower().rstrip(".")
     address = str(loc.get("address") or "")
     if state and state not in ("ca", "calif", "california", "us-ca"):
@@ -444,6 +444,7 @@ def _address_verdict(loc):
         return "local"
     if not city:
         local, foreign = _geo_mentions(address)
+        foreign = foreign or bool(re.search(r"\bsan diego\b(?!\s+county)", address, re.I))
         return "local" if local else "out_of_area" if foreign else ""
     if city in OUT_OF_AREA_CITIES or city == "san diego" or state:
         return "out_of_area"
@@ -3003,6 +3004,9 @@ def qualify_lead(biz, sq):
     elif verified and trade in SCORING["appointment_trades"]:
         trade_prior, prior_reason = GB["trade_appt"], "appointment trade"
     prior_reason += f" — budget proxy (+{trade_prior})"
+    _load = (sq.get("load_signal_total") or 0) if (len(phones_list) > 1
+             or len(biz.get("own_domains", [])) > 1) else 0
+    scale = GB["observed_scale"] if verified and _load >= LOAD_HOT_MIN else 0
     if hiring_role_match:
         if strong_hiring:
             gb += GB["automatable_role"]
@@ -3017,10 +3021,10 @@ def qualify_lead(biz, sq):
         else:
             gb += GB["generic_hiring_weak"]
             reasons.append(f"generic hiring signal — no own-site proof (+{GB['generic_hiring_weak']})")
-        if gb < trade_prior:
-            gb = trade_prior
-            reasons[-1] = f"generic hiring signal, scored as {prior_reason}"
-    elif verified:
+    if (hiring_role_match or hiring_signals) and gb < trade_prior + scale:
+        gb = trade_prior + scale
+        reasons[-1] += f" — scored as trade prior + observed scale (+{gb})"
+    elif verified and not (hiring_role_match or hiring_signals):
         if trade_prior:
             gb += trade_prior
             reasons.append(prior_reason)
@@ -6439,7 +6443,13 @@ def signal_sweep_candidates(cache):
             priority += 10    # the search failed on it today: everyone else first
         score = biz.get("lead_score", {}).get("score", 0)
         candidates.append((priority, -score, norm, biz))
-    candidates.sort(key=lambda x: (x[0], x[1]))
+    def _order(c):
+        if c[0] % 10 < 2:
+            return (c[0], c[1])
+        b = c[3]
+        warm = (b.get("lead_score") or {}).get("tier") in ("Hot", "Warm")
+        return (c[0], not warm, min(b.get("hiring_checked_at") or "", b.get("review_checked_at") or ""))
+    candidates.sort(key=_order)
     return candidates
 
 
@@ -6575,7 +6585,8 @@ def _strong_rows(biz, key):
 
 
 def _complaint_rows(biz):
-    return [r for r in _strong_rows(biz, "review_signals") if r.get("complaints")]
+    return [r for r in _strong_rows(biz, "review_signals")
+            if r.get("complaints") and r.get("source_kind") != "own_site"]
 
 
 def _hiring_facts(biz):
