@@ -434,7 +434,9 @@ def _address_verdict(loc):
     A published address is an observation, so any other California city is out
     of area. No city, or no readable one, is '' — unknown, never a negative."""
     loc = loc or {}
-    city = " ".join(re.split(r"[\s-]+", str(loc.get("city") or "").strip().lower()))
+    _city_raw = str(loc.get("city") or "").strip()
+    _city_raw = re.sub(r"\s*,\s*(?:ca|calif|california)\b.*$", "", _city_raw, flags=re.I)
+    city = " ".join(re.split(r"[\s-]+", _city_raw.lower()))
     state = str(loc.get("state") or "").strip().lower().rstrip(".")
     address = str(loc.get("address") or "")
     if state and state not in ("ca", "calif", "california", "us-ca"):
@@ -444,6 +446,7 @@ def _address_verdict(loc):
         return "local"
     if not city:
         local, foreign = _geo_mentions(address)
+        foreign = foreign or bool(re.search(r"\bsan diego\b(?!\s+county)", address, re.I))
         return "local" if local else "out_of_area" if foreign else ""
     if city in OUT_OF_AREA_CITIES or city == "san diego" or state:
         return "out_of_area"
@@ -1471,10 +1474,9 @@ SCORING = {
         # pillar at all (hiring absent, trade prior absent) and could not reach
         # the Hot bar however much load it showed.
         #
-        # It cannot inflate a hiring business: this pillar caps at 25 and an
-        # automatable-role hire alone already awards 25, so observed_scale only
-        # ever changes the score of a business that has NO hiring evidence —
-        # exactly the construction case this issue exists for.
+        # QC follow-up M2: with hiring evidence present, the growth floor is
+        # trade_prior + observed_scale, so a verified firm with real observed
+        # load keeps this award whether or not it is hiring.
         "observed_scale": 20,
     },
     "digital_footing": {        # T2: Enough maturity to integrate with? Real gaps?
@@ -3003,6 +3005,9 @@ def qualify_lead(biz, sq):
     elif verified and trade in SCORING["appointment_trades"]:
         trade_prior, prior_reason = GB["trade_appt"], "appointment trade"
     prior_reason += f" — budget proxy (+{trade_prior})"
+    _load = (sq.get("load_signal_total") or 0) if (len(phones_list) > 1
+             or len(biz.get("own_domains", [])) > 1) else 0
+    scale = GB["observed_scale"] if verified and _load >= LOAD_HOT_MIN else 0
     if hiring_role_match:
         if strong_hiring:
             gb += GB["automatable_role"]
@@ -3017,20 +3022,19 @@ def qualify_lead(biz, sq):
         else:
             gb += GB["generic_hiring_weak"]
             reasons.append(f"generic hiring signal — no own-site proof (+{GB['generic_hiring_weak']})")
-        if gb < trade_prior:
-            gb = trade_prior
-            reasons[-1] = f"generic hiring signal, scored as {prior_reason}"
-    elif verified:
+    if (hiring_role_match or hiring_signals) and gb < trade_prior + scale:
+        gb = trade_prior + scale
+        _parts = "trade prior" + (" + observed scale" if scale else "")
+        reasons[-1] += f" — scored as {_parts} (+{min(gb, GB['max'])})"
+    elif verified and not (hiring_role_match or hiring_signals):
         if trade_prior:
             gb += trade_prior
             reasons.append(prior_reason)
         # NWP-LEAD-18: observed multi-site / multi-line scale is budget evidence
         # for trades with no prior at all (construction). Tier-1 of the ICP per
-        # AGENTS.md §2. Deliberately in the `elif` chain: a business WITH hiring
-        # evidence never reaches this branch, so this cannot inflate one.
-        _scale = (sq.get("load_signal_total") or 0) if (len(phones_list) > 1
-                 or len(biz.get("own_domains", [])) > 1) else 0
-        if _scale >= LOAD_HOT_MIN:
+        # AGENTS.md §2. The hiring branch above now applies the same award as a
+        # floor (QC follow-up M2); `scale` was computed once for both.
+        if scale:
             gb += GB["observed_scale"]
             reasons.append(f"observed multi-site/multi-line scale — budget proxy "
                            f"(+{GB['observed_scale']})")
@@ -4571,9 +4575,71 @@ def _scratch_files():
     return _cm()
 
 
+def _test_qc9_fixes():
+    """Regression fixtures for the PR #9 QC follow-ups (M2, M4, M3, m1)."""
+    # M3: only a CA suffix is stripped from a structured city string.
+    assert _address_verdict({"city": "Murrieta, CA", "state": "CA"}) == "local", "M3 fail: Murrieta, CA"
+    assert _address_verdict({"city": "Vista, NY"}) != "local", "M3 fail: Vista, NY read as local"
+    assert _address_verdict({"address": "1 Main St, San Diego, CA 92123"}) == "out_of_area", \
+        "M3 fail: San Diego street address stayed local"
+    assert _address_verdict({"address": "1 Main St, Oceanside, CA 92054"}) == "local", \
+        "M3 fail: Oceanside street address demoted"
+
+    # M2: hiring evidence cannot cancel the observed-scale award.
+    up = {"status": "up", "confidence": "high", "website_score": 5,
+          "automation_gaps": [], "load_signal_total": LOAD_HOT_MIN}
+    job = {"title": "Now hiring", "url": "https://j.com/1", "entity_match": "strong",
+           "source_kind": "job_board"}
+
+    def gb(trade, sq, phones=("(951) 225-1131", "(951) 225-1132"), rows=(job,)):
+        biz = {"trade": trade, "phones": list(phones), "own_domains": ["a.com"],
+               "hiring_signals": list(rows)}
+        return qualify_lead(biz, sq)["breakdown"]["growth_budget"]
+    assert gb("Plumbing", up) == 5 + 20, f"M2 fail: hiring + observed load = {gb('Plumbing', up)}"
+    assert gb("Plumbing", up, phones=("(951) 225-1131",)) == 6, \
+        f"M2 fail: no observed load should not add scale ({gb('Plumbing', up, phones=('(951) 225-1131',))})"
+    assert gb("Accounting", up, phones=("(951) 225-1131",)) == 8, "M2 fail: admin prior floor"
+    assert gb("Plumbing", {"status": "blocked", "confidence": "low", "load_signal_total": 99}) == 6, \
+        "M2 fail: unread site earned observed scale"
+
+    # m1: own-site testimonials about other firms are not complaint evidence.
+    yelp = {"title": "t", "complaints": ["no response"], "entity_match": "strong",
+            "source_kind": "review_site", "url": "https://yelp.com/biz/acme"}
+    own = {"title": "t", "complaints": ["slow"], "entity_match": "strong",
+           "source_kind": "own_site", "url": "https://acmefid.com/testimonials"}
+
+    def rrows(*rows):
+        return {"name": "Acme Fiduciary", "trade": "Accounting", "phones": ["(951) 225-1131"],
+                "own_domains": ["acmefid.com"], "review_signals": list(rows)}
+    assert _complaint_rows(rrows(own)) == [], "m1 fail: own-site row counted"
+    assert len(_complaint_rows(rrows(own, yelp))) == 1, "m1 fail: review-site row dropped"
+
+    # M4: overdue re-checks prefer Warm, then the oldest check.
+    now = datetime.now(timezone.utc)
+    old, older = (now - timedelta(days=30)).isoformat(), (now - timedelta(days=60)).isoformat()
+    sq = {"status": "up", "confidence": "high", "website_score": 5}
+
+    def stale_lead(label, score, tier, stamp):
+        return {"name": "Firm " + label, "eligibility_state": "eligible",
+                "site_quality": sq, "lead_score": {"score": score, "tier": tier},
+                "hiring_checked": True, "review_checked": True,
+                "hiring_checked_at": stamp, "review_checked_at": stamp}
+    cache = {"businesses": {
+        "cold_new": stale_lead("cold_new", 20, "Cold", old),
+        "warm_old": stale_lead("warm_old", 50, "Warm", older),
+        "warm_new": stale_lead("warm_new", 70, "Warm", old),
+        "never": {"name": "Fresh Firm", "eligibility_state": "eligible", "site_quality": sq,
+                  "lead_score": {"score": 40, "tier": "Cold"}},
+    }}
+    order = [c[2] for c in signal_sweep_candidates(cache)]
+    assert order[0] == "never", f"M4 fail: never-checked priority lost ({order})"
+    assert order[1:] == ["warm_old", "warm_new", "cold_new"], f"M4 fail: stale order {order[1:]}"
+
+
 def _test_qc_fixes():
     """Regression fixtures for the 2026-12-21 QC audit. Offline: no network, no
     live files. One function per change so a failure names what broke."""
+    _test_qc9_fixes()
     _test_c1_retention_and_cache_safety()
     _test_c2_block_rules()
     _test_c3_visible_text()
@@ -6439,7 +6505,13 @@ def signal_sweep_candidates(cache):
             priority += 10    # the search failed on it today: everyone else first
         score = biz.get("lead_score", {}).get("score", 0)
         candidates.append((priority, -score, norm, biz))
-    candidates.sort(key=lambda x: (x[0], x[1]))
+    def _order(c):
+        if c[0] % 10 < 2:
+            return (c[0], c[1])
+        b = c[3]
+        warm = (b.get("lead_score") or {}).get("tier") in ("Hot", "Warm")
+        return (c[0], not warm, min(b.get("hiring_checked_at") or "", b.get("review_checked_at") or ""))
+    candidates.sort(key=_order)
     return candidates
 
 
@@ -6575,7 +6647,8 @@ def _strong_rows(biz, key):
 
 
 def _complaint_rows(biz):
-    return [r for r in _strong_rows(biz, "review_signals") if r.get("complaints")]
+    return [r for r in _strong_rows(biz, "review_signals")
+            if r.get("complaints") and r.get("source_kind") != "own_site"]
 
 
 def _hiring_facts(biz):
