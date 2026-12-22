@@ -31,8 +31,10 @@ Job definitions come from `~/.hermes/cron/jobs.json`.
   generator (0 5,13,21 UTC) because the generator can run long; also invoked
   by the briefing wrapper above.
 
-Note: the README's example schedule block still says `0 6,14,22 * * 1-5`
-(PT comment) while the live job is `0 13,21,5 * * 1-5` UTC.
+The generator stops itself at 360 s (`--deadline-seconds`), under the job's 420 s
+limit. Exit code 2 means the cache file could not be read: a copy is in
+`~/.hermes/scripts/reports/cache-corrupt-<time>.json`, and the newest
+`cache-backup-*.json` beside it is the one to restore.
 
 ## How Hermes resolves the `script` field
 

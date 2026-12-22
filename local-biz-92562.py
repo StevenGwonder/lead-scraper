@@ -971,8 +971,8 @@ AGGREGATOR_TITLE_PATTERNS = [
 ]
 
 # ── TRADE QUERIES — SPLIT INTO ROTATION GROUPS ──
-# Fix 5: expanded to cover neighboring cities (Wildomar, Menifee, Lake Elsinore)
-# Phase 2: expanded to 6 groups (A-F) — trades + admin/operations businesses
+# One group per run. A-H cover the Murrieta/Temecula core; the groups appended
+# below the table cover the rest of SERVICE_AREA.
 TRADE_GROUPS = [
     # Group A: Plumbing + HVAC
     {"Plumbing": ["plumber Murrieta CA", "plumber Temecula CA", "plumber Wildomar CA"],
@@ -5984,7 +5984,7 @@ def generate_html_report(cache, zip_code="92562", prev_run=None):
 <div class="hero">
     <div class="hero-logo">North Web Pro <span>Lead Scout</span></div>
     <div class="hero-tagline">Your Guide Thru The Digital Wilderness</div>
-    <div class="hero-meta">ZIP <strong>{zip_code}</strong> · Murrieta · Temecula · Wildomar<br>{today} · {total_runs} runs · {new_count} new · {len(hot)} hot leads</div>
+    <div class="hero-meta">ZIP <strong>{zip_code}</strong> · Riverside County · North San Diego County<br>{today} · {total_runs} runs · {new_count} new · {len(hot)} hot leads</div>
 </div>
 <div class="container">
 {body}
