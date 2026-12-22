@@ -22,6 +22,7 @@ import urllib.parse
 import urllib.error
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
 
 SEARXNG = "http://localhost:8888/search"
@@ -1003,6 +1004,13 @@ LOAD_SIGNALS = {
         "permit- or inspection-driven scheduling",
     ),
 }
+# "24/7 client access", "portal available 24/7", "log in 24/7": software uptime,
+# not a person answering the phone. Such a match is skipped unless the same
+# phrase names emergency work ("24/7 emergency service").
+LOAD_IGNORE_NEAR = re.compile(r"client access|\bportal\b|your project|\blog[\s-]?in\b", re.I)
+LOAD_IGNORE_WINDOW = 80
+LOAD_IGNORE_EXCEPT = re.compile(r"^\W*(?:\w+\W+){0,2}?(?:emergency|repair|dispatch)", re.I)
+
 # "no online booking" is manual-scheduling evidence for ANY trade. Appointment
 # trades already receive their own +10 award for it, so this load version is
 # applied only to NON-appointment trades to avoid double-counting.
@@ -1042,6 +1050,25 @@ HIRING_VERBS = [
     "apply now", "apply today", "open position", "job opening",
     "career opportunity", "careers at", "work with us",
 ]
+
+
+
+def _phrase_re(phrases):
+    """Whole-phrase matcher (singular or plural). A bare substring test read a hiring role into every
+    page whose JavaScript calls `dispatchEvent`."""
+    return re.compile(r"(?<![\w-])(" + "|".join(
+        re.escape(p) for p in sorted(phrases, key=len, reverse=True))
+        + r")(?:s|resentatives?)?(?![\w-])", re.I)
+
+
+AUTOMATABLE_ROLE_RE = _phrase_re(AUTOMATABLE_ROLES)
+HIRING_VERB_RE = _phrase_re(HIRING_VERBS)
+
+
+def _phrase_hits(rx, text):
+    """Distinct phrases of a _phrase_re matcher found in text, in page order."""
+    return list(dict.fromkeys(m.group(1).lower() for m in rx.finditer(text or "")))
+
 
 # NWP-LEAD-15/18 (2026-09-12): first-party careers/apply page discovery.
 #
@@ -1878,8 +1905,93 @@ def parse_jsonld(html):
     return out
 
 
+class _PageParser(HTMLParser):
+    """One pass over a page: what a visitor can read, and what it embeds."""
+    SKIP = ("script", "style", "template")
+    TEXT_ATTRS = ("alt", "title", "value", "aria-label")
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.text, self.attrs_text, self.skip = [], [], None
+        self.srcs, self.iframes, self.hrefs, self.scripts = [], [], [], []
+        self._inline = False
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip == "template":
+            return
+        a = {k: v for k, v in attrs if v}
+        for k in ("src", "data-src"):
+            if a.get(k) and tag in ("script", "iframe", "embed"):
+                self.srcs.append(a[k])
+                if tag == "iframe":
+                    self.iframes.append(a[k])
+        if tag == "a" and a.get("href"):
+            self.hrefs.append(a["href"])
+        if tag in self.SKIP:
+            self.skip = tag
+            self._inline = tag == "script" and "json" not in a.get("type", "").lower()
+            return
+        if not (tag == "input" and a.get("type", "").lower() == "hidden"):
+            self.attrs_text += [a[k] for k in self.TEXT_ATTRS if a.get(k)]
+        self.text.append(" ")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in ("script", "style"):       # <script/> is not self-closing in HTML
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if tag == self.skip:
+            self.skip = None
+        self.text.append(" ")
+
+    def handle_data(self, data):
+        if self.skip is None:
+            self.text.append(data)
+        elif self.skip == "script" and self._inline:
+            self.scripts.append(data)
+
+
+_QUOTES = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u00a0": " "})
+
+
+def _parse_page(html):
+    """Parse once per page (~20 ms) and reuse: {"words","text","srcs","iframes",
+    "hrefs","scripts"}. `text` is the readable text followed by the alt/title/
+    value/aria-label text; `words` counts the readable part only."""
+    p = _PageParser()
+    try:
+        p.feed(html or "")
+        p.close()
+    except Exception as ex:  # noqa: BLE001 — a malformed page keeps what was read
+        log(f"  page parse stopped early: {ex}")
+    body = " ".join("".join(p.text).translate(_QUOTES).split())
+    attrs = " | ".join(dict.fromkeys(" ".join(t.translate(_QUOTES).split()) for t in p.attrs_text))
+    return {"words": len(body.split()), "text": f"{body} | {attrs}" if attrs else body,
+            "srcs": p.srcs, "iframes": p.iframes, "hrefs": p.hrefs, "scripts": p.scripts}
+
+
+def _visible_text(html):
+    """What a visitor can read on a page (no script, no style, no markup)."""
+    return _parse_page(html)["text"]
+
+
+def _load_match(name, pattern, text):
+    """First match of a load pattern that is not about software uptime."""
+    for m in re.finditer(pattern, text, re.I):
+        if name == "emergency_hours" and m.group(0).startswith("24"):
+            near = text[max(0, m.start() - LOAD_IGNORE_WINDOW):m.end() + LOAD_IGNORE_WINDOW]
+            if LOAD_IGNORE_NEAR.search(near) and not LOAD_IGNORE_EXCEPT.match(text[m.end():m.end() + 40]):
+                continue
+        return m
+    return None
+
+
 def _load_signals(html_lower, complete, gaps=None, trade=None, html_raw=None):
     """NWP-LEAD-18: observed operational-load signals from a FULLY READ page.
+
+    `html_lower`/`html_raw` are the page's VISIBLE text (_visible_text), so a
+    phrase inside a script or a CSS class can never count as load.
 
     Returns a list of {"name","weight","reason","match"} dicts. Each dict is a
     PRESENT-state observation, not an inference — the pattern matched actual page
@@ -1895,7 +2007,7 @@ def _load_signals(html_lower, complete, gaps=None, trade=None, html_raw=None):
         return []
     found = []
     for _name, (_weight, _pat, _reason) in LOAD_SIGNALS.items():
-        m = re.search(_pat, html_lower, re.I)
+        m = _load_match(_name, _pat, html_lower)
         if m:
             found.append({"name": _name, "weight": _weight, "reason": _reason,
                           "match": m.group(0)[:60]})
@@ -2071,6 +2183,7 @@ def check_website(domain, trade=""):
 
     html = page["html"]
     html_lower = html.lower()
+    home = _parse_page(html)
     # SGW-943: did we read the WHOLE page? If not, a marker we failed to find
     # is UNKNOWN, not ABSENT (AGENTS.md §1b). This is the flag the gap logic
     # uses to decide whether it may claim "no CRM" / "no analytics" at all.
@@ -2121,6 +2234,7 @@ def check_website(domain, trade=""):
 
     # ── T15: pull in /contact and /about to fill contact/phone gaps ──
     combined = html
+    pages = [home]           # parsed once each, reused by every text check below
     sub_links = []
     for href in re.findall(r'href=["\']([^"\']+)["\']', html, re.I):
         if any(k in href.lower() for k in ("contact", "about")):
@@ -2135,16 +2249,17 @@ def check_website(domain, trade=""):
     # carry a lead to the Hot bar. One extra fetch, no search queries, no
     # tokens. Runs INSIDE the existing MAX_FETCHES budget so per-site cost stays
     # bounded on the cron host.
-    careers_html = ""
+    careers = None
     careers_url = ""
     careers_link = _find_careers_link(html, page["final_url"], base)
     if careers_link and fetches < MAX_FETCHES:
         fetches += 1
         car = _fetch_html(careers_link, retries=0)
         if car["ok"]:
-            careers_html = car["html"]
+            careers = _parse_page(car["html"])
+            pages.append(careers)
             careers_url = car.get("final_url") or careers_link
-            combined += "\n" + careers_html
+            combined += "\n" + car["html"]
 
     for link in sub_links:
         if fetches >= MAX_FETCHES:
@@ -2152,8 +2267,10 @@ def check_website(domain, trade=""):
         fetches += 1
         sub = _fetch_html(link, retries=0)
         if sub["ok"]:
+            pages.append(_parse_page(sub["html"]))
             combined += "\n" + sub["html"]
     combined_lower = combined.lower()
+    visible = " | ".join(p["text"] for p in pages)
 
     # ── T16: schema.org JSON-LD is authoritative — merge its contact facts ──
     jl = parse_jsonld(combined)
@@ -2223,10 +2340,9 @@ def check_website(domain, trade=""):
     # assert when the page was actually read — a fetch failure yields no claim
     # (AGENTS.md 1b).
     own_site_hiring = None
-    if careers_html:
-        car_lower = careers_html.lower()
-        roles = [r_ for r_ in AUTOMATABLE_ROLES if r_ in car_lower]
-        verbs = [v for v in HIRING_VERBS if v in car_lower]
+    if careers:
+        roles = _phrase_hits(AUTOMATABLE_ROLE_RE, careers["text"])
+        verbs = _phrase_hits(HIRING_VERB_RE, careers["text"])
         if roles and verbs:
             own_site_hiring = {
                 "title": "Careers page (own site)",
@@ -2238,11 +2354,11 @@ def check_website(domain, trade=""):
 
     # NWP-LEAD-18: observed operational load. `complete` = the read was not
     # truncated, so the page can actually be observed (AGENTS.md §1b). Scanned
-    # over the COMBINED html (homepage + contact/about + careers) so an
+    # over the VISIBLE text of every page read (homepage + contact/about + careers) so an
     # after-hours line advertised on the contact page still counts.
     # gaps must be computed first so the booking-gap load signal can see them
-    load = _load_signals(combined_lower, complete=not page_truncated,
-                         gaps=gaps, trade=trade, html_raw=combined)
+    load = _load_signals(visible.lower(), complete=not page_truncated,
+                         gaps=gaps, trade=trade, html_raw=visible)
 
     return {"status": "up", "confidence": "high",
             "website_score": website_score, "automation_gaps": gaps,
@@ -2300,7 +2416,7 @@ def search_hiring_signals(biz_name, cache_key, cache):
             combined = title + " " + snippet
 
             # T6: require a real hiring verb, not just the echoed query keyword
-            has_verb = any(v in combined for v in HIRING_VERBS)
+            has_verb = bool(HIRING_VERB_RE.search(combined))
             # T6: require biz name in title or URL to avoid unrelated aggregator pages
             name_present = any(w in title or w in url for w in name_words) if name_words else (biz_name_lower[:6] in title or biz_name_lower[:6] in url)
             if not (has_verb and name_present):
@@ -2316,7 +2432,7 @@ def search_hiring_signals(biz_name, cache_key, cache):
 
             hiring_found = True
             # T6: flag automatable role if mentioned
-            if any(role in combined for role in AUTOMATABLE_ROLES):
+            if AUTOMATABLE_ROLE_RE.search(combined):
                 role_match = True
             hiring_results.append({
                 "title": r.get("title", "")[:70],
@@ -4125,6 +4241,53 @@ def _test_qc_fixes():
     """Regression fixtures for the 2026-12-21 QC audit. Offline: no network, no
     live files. One function per change so a failure names what broke."""
     _test_c1_retention_and_cache_safety()
+    _test_c3_visible_text()
+
+
+def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", **subpages):
+    """check_website() with the network replaced by {path: html} pages."""
+    import unittest.mock as mock
+
+    def fetch(url, timeout=0, retries=0):
+        path = urllib.parse.urlsplit(url).path.strip("/")
+        html = subpages.get(path) if path else home
+        if html is None:
+            return {"ok": False, "reason": "http", "code": 404}
+        return {"ok": True, "html": html, "final_url": f"https://{host}/{path}", "truncated": False}
+    with mock.patch.dict(globals(), {"_fetch_html": fetch}):
+        return check_website(host, trade)
+
+
+_FILLER = "<p>" + "We repair pipes and drains for homes in the valley. " * 30 + "</p>"
+
+
+def _test_c3_visible_text():
+    t = _visible_text('<title>Acme</title><style>.dispatcher{}</style><script>el.dispatchEvent(x)</script>'
+                      '<p>We\u2019re  hiring</p><img alt="Call us 24/7"><input type="hidden" value="secret">')
+    assert t == "Acme We're hiring | Call us 24/7", f"C3 fail: visible text {t!r}"
+
+    link = _FILLER + '<a href="/careers">Careers</a>'
+
+    def role(page):
+        return _read_fake_site(link, careers=page)["own_site_hiring"]
+    assert role("<script>b.dispatchEvent(new Event('x'))</script><h1>Join our team</h1><p>Plumbers wanted</p>") is None, \
+        "C3 fail: dispatchEvent read as a dispatcher role"
+    got = role("<h1>We are hiring</h1><p>Dispatcher and front desk. Apply now.</p>")
+    assert got and got["roles"] == ["dispatcher", "front desk"], f"C3 fail: real careers page {got}"
+    assert role("<h1>Now Hiring Plumber</h1><p>Office managers too</p>")["verbs"] == ["now hiring"], \
+        "C3 fail: 'Now Hiring Plumber' lost its verb"
+    assert role("<h1>Job openings</h1><p>Customer service representatives</p>"), "C3 fail: plural lost"
+    assert role("<h1>Now hiring</h1><p>Re-scheduling and rescheduling</p>") is None, \
+        "C3 fail: role matched inside another word"
+
+    def load(html):
+        return {s["name"] for s in _read_fake_site(_FILLER + html)["load_signals"]}
+    assert "emergency_hours" not in load("<li>24/7 Client Access</li>"), "C3 fail: client access read as intake"
+    assert "emergency_hours" not in load("<p>Your portal is available 24/7</p>"), "C3 fail: portal uptime"
+    assert "emergency_hours" not in load("<script>var a='24/7 emergency service'</script>"), "C3 fail: script text"
+    for real in ("24/7 emergency service", "Burst pipe? We answer 24 hours. 24 hour plumber",
+                 "<a>Login</a> 24/7 Emergency Repair"):
+        assert "emergency_hours" in load(f"<p>{real}</p>"), f"C3 fail: real emergency line lost: {real}"
 
 
 def _test_c1_retention_and_cache_safety():
