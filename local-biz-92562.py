@@ -1424,6 +1424,8 @@ NAME_SUFFIXES = [
 # cap with a bounded sweep that eventually reaches every eligible prospect.
 SIGNAL_RECHECK_DAYS = 14       # freshness window — re-run checks older than this
 SIGNAL_SWEEP_LIMIT = 12        # eligible prospects processed per run
+SIGNAL_STALE_EVERY = 3         # 1 firm in 3 is an overdue re-check (4 of the 12 checks)
+SIGNAL_MAX_FAILURES = 3        # searches failing in a row = outage: stop the sweep
 SIGNAL_COVERAGE_TARGET = 90    # % of eligible prospects to reach (report only)
 SIGNAL_COVERAGE_REPORT = "coverage-report.json"   # in REPORT_DIR; written by crawl runs only
 
@@ -1593,8 +1595,18 @@ def log(msg):
     print(f"[local-biz] {msg}", file=sys.stderr)
 
 
+class SearchResults(list):
+    """Search hits plus `ok`: did the search actually run? An empty list with
+    ok=False is an outage, not "nothing found" (AGENTS.md §1b)."""
+    ok = True
+
+
+def _search_failed(results):
+    return not results and not getattr(results, "ok", False)
+
+
 def searx_search(query, limit=15, retries=1, delay=5):
-    """Query SearXNG with generous delays."""
+    """Query SearXNG with generous delays. Returns SearchResults."""
     params = urllib.parse.urlencode({"q": query, "format": "json", "limit": limit})
     url = f"{SEARXNG}?{params}"
     for attempt in range(retries + 1):
@@ -1606,6 +1618,8 @@ def searx_search(query, limit=15, retries=1, delay=5):
                 suspended = data.get("unresponsive_engines", [])
                 if suspended:
                     log(f"  {len(suspended)} engines suspended")
+                results = SearchResults(results)
+                results.ok = bool(results) or not suspended
                 return results
         except urllib.error.URLError as e:
             log(f"  SearXNG error: {e}")
@@ -1615,7 +1629,9 @@ def searx_search(query, limit=15, retries=1, delay=5):
             log(f"  SearXNG error: {e}")
             if attempt < retries:
                 time.sleep(delay)
-    return []
+    failed = SearchResults()
+    failed.ok = False
+    return failed
 
 
 # ── SGW-925: GOOGLE PLACES IDENTITY ENRICHMENT (DORMANT) ────────────────
@@ -2641,6 +2657,26 @@ def check_website(domain, trade=""):
             "observed_at": datetime.now(timezone.utc).isoformat()}
 
 
+def _check_is_fresh(biz, kind):
+    """Was this signal ('hiring' | 'review') checked within SIGNAL_RECHECK_DAYS?
+    The one freshness rule: a check with no usable timestamp is stale."""
+    if not biz.get(f"{kind}_checked"):
+        return False
+    try:
+        at = datetime.fromisoformat(biz.get(f"{kind}_checked_at") or "")
+    except (TypeError, ValueError):
+        return False
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - at).days <= SIGNAL_RECHECK_DAYS
+
+
+def _note_search_failure(biz):
+    """The search did not run: keep what we had, leave the check due (C7)."""
+    biz["search_failed_at"] = datetime.now(timezone.utc).isoformat()
+    return None
+
+
 def search_hiring_signals(biz_name, cache_key, cache):
     """T6+T10: Role-aware hiring search. Only flags when a real hiring verb + biz name
     appear together; sets hiring_role_match=True for AUTOMATABLE_ROLES matches.
@@ -2650,18 +2686,7 @@ def search_hiring_signals(biz_name, cache_key, cache):
     if not biz_name or len(biz_name) < 3:
         return False
     cached = cache.get("businesses", {}).get(cache_key, {})
-    # SGW-939: freshness — a check older than SIGNAL_RECHECK_DAYS is re-run
-    # (job postings rot; a stale "not hiring" from months ago is not current).
-    _checked_at = cached.get("hiring_checked_at")
-    if cached.get("hiring_checked") and _checked_at:
-        try:
-            _age = (datetime.now(timezone.utc) - datetime.fromisoformat(_checked_at)).days
-        except ValueError:
-            _age = 0
-        if _age <= SIGNAL_RECHECK_DAYS:
-            return bool(cached.get("hiring_signals", []))
-    elif cached.get("hiring_checked"):
-        # legacy entry without timestamp — treat as fresh (matches old behavior)
+    if _check_is_fresh(cached, "hiring"):
         return bool(cached.get("hiring_signals", []))
 
     biz_name_lower = biz_name.lower()
@@ -2676,6 +2701,10 @@ def search_hiring_signals(biz_name, cache_key, cache):
 
     for q in [f"{biz_name} hiring", f"{biz_name} jobs"]:
         results = searx_search(q, limit=6, delay=6)
+        if _search_failed(results):
+            if hiring_results:
+                break           # the first query did find something: keep it
+            return _note_search_failure(cached)
         for r in results:
             title = (r.get("title", "") or "").lower()
             snippet = (r.get("content", "") or "").lower()
@@ -2742,21 +2771,13 @@ def search_review_signals(biz_name, cache_key, cache):
         return False
     # Check cache first — don't re-search within the freshness window
     cached = cache.get("businesses", {}).get(cache_key, {})
-    # SGW-939: freshness — a check older than SIGNAL_RECHECK_DAYS is re-run
-    _checked_at = cached.get("review_checked_at")
-    if cached.get("review_checked") and _checked_at:
-        try:
-            _age = (datetime.now(timezone.utc) - datetime.fromisoformat(_checked_at)).days
-        except ValueError:
-            _age = 0
-        if _age <= SIGNAL_RECHECK_DAYS:
-            return bool(cached.get("review_signals", []))
-    elif cached.get("review_checked"):
-        # legacy entry without timestamp — treat as fresh (matches old behavior)
+    if _check_is_fresh(cached, "review"):
         return bool(cached.get("review_signals", []))
-    
+
     review_results = []
     results = searx_search(f"{biz_name} reviews", limit=8, delay=6)
+    if _search_failed(results):
+        return _note_search_failure(cached)
     name_words = _distinctive_name_tokens(biz_name)
     for r in results:
         title = (r.get("title", "") or "").lower()
@@ -4531,6 +4552,7 @@ def _test_qc_fixes():
     _test_c5_scoring_floor()
     _test_c9_platforms()
     _test_c6_unfreeze()
+    _test_c7_search_outage_and_freshness()
 
 
 def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", truncated=False, **subpages):
@@ -4787,6 +4809,82 @@ def _test_c6_unfreeze():
     assert biz["far"]["directory_record"] and biz["far"]["eligibility_state"] == "research" \
         and biz["far"]["lead_score"]["score"] == 0 and biz["far"]["review_signals"], \
         "C6 fail: out-of-area record changed state or lost evidence"
+
+
+def _test_c7_search_outage_and_freshness():
+    import io
+    import unittest.mock as mock
+    now = datetime.now(timezone.utc)
+
+    def ago(days):
+        return (now - timedelta(days=days)).isoformat()
+
+    def answer(payload):
+        return mock.patch.object(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(json.dumps(payload).encode()))
+    with mock.patch.object(time, "sleep"):
+        with answer({"results": [], "unresponsive_engines": [["google", "timeout"]]}):
+            assert _search_failed(searx_search("x")), "C7 fail: suspended engines read as 'nothing found'"
+        with answer({"results": []}):
+            assert not _search_failed(searx_search("x")), "C7 fail: an honest empty answer read as an outage"
+        with mock.patch.object(urllib.request, "urlopen", side_effect=urllib.error.URLError("down")):
+            assert _search_failed(searx_search("x")), "C7 fail: connection error read as 'nothing found'"
+
+    empty, down = SearchResults(), SearchResults()
+    down.ok = False
+    prior = {"name": "Acme Fiduciary", "own_domains": ["acmefid.com"], "hiring_checked": True,
+             "hiring_checked_at": ago(30), "hiring_signals": [{"title": "kept"}],
+             "review_checked": True, "review_checked_at": ago(30), "review_signals": [{"title": "kept"}]}
+    for kind, search in (("hiring", search_hiring_signals), ("review", search_review_signals)):
+        for result, stamped in ((down, False), (empty, True)):
+            c = {"businesses": {"k": json.loads(json.dumps(prior))}}
+            with mock.patch.dict(globals(), {"searx_search": lambda *a, **k: result}), mock.patch.object(time, "sleep"):
+                got = search("Acme Fiduciary", "k", c)
+            b = c["businesses"]["k"]
+            assert _check_is_fresh(b, kind) is stamped and bool(b[f"{kind}_signals"]) is not stamped \
+                and (got is None) is not stamped, f"C7 fail: {kind} after ok={result.ok}: {b}"
+
+    # one freshness rule, and undated or broken stamps are stale
+    for stamp, fresh in ((ago(1), True), (ago(14), True), (ago(16), False), (None, False), ("junk", False)):
+        assert _check_is_fresh({"hiring_checked": True, "hiring_checked_at": stamp}, "hiring") is fresh, stamp
+    assert not _check_is_fresh({"hiring_checked_at": ago(1)}, "hiring")
+
+    # overdue re-checks get a share of the sweep; firms that failed today wait
+    sq = {"status": "up", "confidence": "high", "website_score": 5, "automation_gaps": []}
+    done = {"hiring_checked": True, "review_checked": True, "hiring_checked_at": ago(30), "review_checked_at": ago(30)}
+    base = {"site_quality": sq, "trade": "Painting", "phones": ["(951) 225-1131"], "eligibility_state": "eligible",
+            "has_own_site": False, "own_domains": [], "lead_score": {"score": 1}, "last_seen": ago(0),
+            "first_seen": ago(0)}
+    bizs = {f"new{n}": {**base, "name": f"Newfirm{n} Painting"} for n in range(9)}
+    bizs |= {f"old{n}": {**base, **done, "name": f"Oldfirm{n} Painting"} for n in range(9)}
+    bizs["failed"] = {**base, "name": "Failedfirm Painting", "search_failed_at": ago(0)}
+    order = [c[2] for c in sweep_order(signal_sweep_candidates({"businesses": bizs}))]
+    assert [k[:3] for k in order[:6]] == ["new", "new", "old"] * 2 and order[-1] == "failed" \
+        and len(order) == 19, f"C7 fail: sweep order {order}"
+
+    # main(): a stale check really re-runs, inside the allowance; an outage stops it
+    def sweep(result):
+        asked = []
+
+        def search(q, *a, **k):
+            asked.append(q)
+            return result
+        with _scratch_files():
+            save_cache({"businesses": json.loads(json.dumps(bizs)), "last_group": 0, "runs": 0, "last_run": None})
+            with mock.patch.object(sys, "argv", ["x", "--group", "3", "--delay", "0"]), \
+                    mock.patch.object(time, "sleep"), mock.patch.dict(globals(), {
+                        "searx_search": search, "run_collector": lambda n, f, *a, **k: f(*a, **k)}):
+                try:
+                    main()
+                except SystemExit:
+                    pass
+            return [q for q in asked if "firm" in q], json.loads(CACHE_FILE.read_text())["businesses"]
+    asked, after = sweep(empty)
+    assert sum(_check_is_fresh(b, k) for b in after.values() for k in ("hiring", "review")) == SIGNAL_SWEEP_LIMIT
+    assert _signal_checked_recently(after["old0"]), "C7 fail: overdue check was not re-run"
+    asked, after = sweep(down)
+    assert len(asked) == SIGNAL_MAX_FAILURES and not any(
+        _check_is_fresh(b, k) for b in after.values() for k in ("hiring", "review")), \
+        f"C7 fail: outage left {asked}"
 
 
 def _test_c1_retention_and_cache_safety():
@@ -6232,23 +6330,8 @@ def write_weekly_brief(cache, top_n=WEEKLY_BRIEF_MAX):
 
 # ── SGW-939: SIGNAL COVERAGE SWEEP + REPORT ────────────────────────────
 def _signal_checked_recently(biz):
-    """SGW-939: True when a business has FRESH (<= SIGNAL_RECHECK_DAYS) checks
-    for BOTH hiring and reviews. A check WITHOUT a timestamp is treated as
-    stale — we cannot verify when it happened, and the coverage report (which
-    requires *_checked_at) would otherwise show 0% forever for legacy entries
-    while the sweep never re-checks them. Re-checking stamps the timestamp."""
-    fresh = True
-    for key in ("hiring_checked_at", "review_checked_at"):
-        ts = biz.get(key)
-        if not ts:
-            return False  # never checked, or legacy checked without timestamp → needs re-check
-        try:
-            age = (datetime.now(timezone.utc) - datetime.fromisoformat(ts)).days
-        except ValueError:
-            return False
-        if age > SIGNAL_RECHECK_DAYS:
-            fresh = False
-    return fresh
+    """SGW-939: True when a business has FRESH checks for BOTH hiring and reviews."""
+    return _check_is_fresh(biz, "hiring") and _check_is_fresh(biz, "review")
 
 
 def signal_sweep_candidates(cache):
@@ -6258,6 +6341,7 @@ def signal_sweep_candidates(cache):
     Replaces the old 'top N by score only' selection which re-checked the
     same high-scorers every run and starved the rest."""
     candidates = []
+    retry_after = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
     for norm, biz in cache.get("businesses", {}).items():
         sq = biz.get("site_quality")
         # Only leads with a website check can carry signal evidence (T14 keeps
@@ -6272,22 +6356,29 @@ def signal_sweep_candidates(cache):
         # website-check loop can promote them once contact is found).
         if biz.get("eligibility_state") == "rejected" or biz.get("directory_record"):
             continue
-        never_h = not biz.get("hiring_checked")
-        never_r = not biz.get("review_checked")
-        stale_h = _signal_checked_recently(biz) is False and not never_h
-        stale_r = _signal_checked_recently(biz) is False and not never_r
-        if never_h and never_r:
-            priority = 0
-        elif never_h or never_r:
-            priority = 1
-        elif stale_h or stale_r:
-            priority = 2
-        else:
+        if _signal_checked_recently(biz):
             continue  # fresh on both — nothing to do
+        # 0 = neither ever checked, 1 = one of them, 2 = both done but stale
+        priority = bool(biz.get("hiring_checked")) + bool(biz.get("review_checked"))
+        if (biz.get("search_failed_at") or "") > retry_after:
+            priority += 10    # the search failed on it today: everyone else first
         score = biz.get("lead_score", {}).get("score", 0)
         candidates.append((priority, -score, norm, biz))
     candidates.sort(key=lambda x: (x[0], x[1]))
     return candidates
+
+
+def sweep_order(candidates):
+    """Every SIGNAL_STALE_EVERY-th place goes to an overdue re-check. Taking
+    never-checked firms strictly first starved re-checks for as long as discovery
+    kept adding names, so no evidence ever aged out."""
+    new = [c for c in candidates if c[0] % 10 < 2]
+    stale = [c for c in candidates if c[0] % 10 >= 2]
+    order = []
+    while new or stale:
+        take = stale if (len(order) + 1) % SIGNAL_STALE_EVERY == 0 else new
+        order.append((take or stale or new).pop(0))
+    return sorted(order, key=lambda c: c[0] >= 10)    # failed-today firms stay last
 
 
 # SGW-942 B1c: tokens that describe a TRADE or a legal form, not an identity.
@@ -6669,10 +6760,7 @@ def generate_coverage_report(cache, out_path=None):
         if biz.get("eligibility_state") == "rejected":
             continue
         eligible += 1
-        h = biz.get("hiring_checked") and biz.get("hiring_checked_at") and \
-            (datetime.now(timezone.utc) - datetime.fromisoformat(biz["hiring_checked_at"])).days <= SIGNAL_RECHECK_DAYS
-        r = biz.get("review_checked") and biz.get("review_checked_at") and \
-            (datetime.now(timezone.utc) - datetime.fromisoformat(biz["review_checked_at"])).days <= SIGNAL_RECHECK_DAYS
+        h, r = _check_is_fresh(biz, "hiring"), _check_is_fresh(biz, "review")
         if not biz.get("hiring_checked") or not biz.get("review_checked"):
             never_checked += 1
         if h:
@@ -7086,25 +7174,25 @@ def main():
     candidates = signal_sweep_candidates(cache)
     log(f"Signal sweep: {len(candidates)} candidates need fresh checks "
         f"(processing up to {SIGNAL_SWEEP_LIMIT} this run)")
-    signal_checks = 0
-    for _prio, _neg_score, norm, biz in candidates[:SIGNAL_SWEEP_LIMIT]:
-        if signal_checks >= SIGNAL_SWEEP_LIMIT or _out_of_time():
-            break
-        biz_name = biz.get("name", "")
-        if not biz.get("hiring_checked") and len(biz_name) >= 3:
-            log(f"  Hiring signals: {biz_name}")
-            run_collector("hiring_signals", search_hiring_signals, biz_name, norm, cache)
-            signal_checks += 1
-            _nap(6)
-        if signal_checks >= SIGNAL_SWEEP_LIMIT or _out_of_time():
-            break
-        if not biz.get("review_checked") and len(biz_name) >= 3:
-            log(f"  Review signals: {biz_name}")
-            run_collector("review_signals", search_review_signals, biz_name, norm, cache)
+    signal_checks = failures = 0
+    searches = (("hiring", search_hiring_signals), ("review", search_review_signals))
+    for _prio, _neg_score, norm, biz in sweep_order(candidates)[:SIGNAL_SWEEP_LIMIT]:
+        for kind, search in searches:
+            if (signal_checks >= SIGNAL_SWEEP_LIMIT or failures >= SIGNAL_MAX_FAILURES
+                    or _out_of_time()):
+                break
+            if _check_is_fresh(biz, kind) or not collector_enabled(f"{kind}_signals"):
+                continue
+            log(f"  {kind.capitalize()} signals: {biz['name']}")
+            found = run_collector(f"{kind}_signals", search, biz["name"], norm, cache)
+            failures = failures + 1 if found is None else 0
             signal_checks += 1
             _nap(6)
         # Recompute lead score with new signals
         biz["lead_score"] = qualify_lead(biz, biz.get("site_quality"))
+        if failures >= SIGNAL_MAX_FAILURES:
+            log("Signal sweep stopped: search is failing — firms left unchecked and due")
+            break
 
     if signal_checks:
         log(f"Signal checks done: {signal_checks}")
