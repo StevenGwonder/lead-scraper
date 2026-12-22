@@ -1305,6 +1305,37 @@ BOOKING_MARKERS = {
     "bookeo": "Bookeo", "opencare": "OpenCare", "dentaloffice": "DentalOffice",
     "mindbody": "Mindbody", "mbo": "Mindbody",
 }
+BOOKING_MARKERS.update({
+    "scheduleengine": "ScheduleEngine", "servicetitan.com/webscheduler": "ServiceTitan Scheduler",
+    "book.housecallpro.com": "Housecall Pro", "online-booking.housecallpro.com": "Housecall Pro",
+    "clienthub.getjobber.com": "Jobber", "leadconnectorhq.com/widget/booking": "GoHighLevel Calendar",
+})
+# C9: trade/office platforms a business runs on. Display only, no points: it tells
+# the caller what an integration would have to work with. name -> vendor domains.
+FIELD_PLATFORM_MARKERS = {
+    "Buildertrend": ("buildertrend.net", "buildertrend.com"),
+    "JobTread": ("jobtread.com",),
+    "Procore": ("procore.com",),
+    "ServiceTitan": ("servicetitan.com",),
+    "Jobber": ("getjobber.com",),
+    "Housecall Pro": ("housecallpro.com",),
+    "AppFolio": ("appfolio.com",),
+    "Buildium": ("managebuilding.com", "buildium.com"),
+    "Clio": ("clio.com",),
+    "Lawmatics": ("lawmatics.com",),
+    "TaxDome": ("taxdome.com",),
+    "EZLynx": ("ezlynx.com",),
+    "GoHighLevel": ("leadconnectorhq.com", "msgsndr.com", "gohighlevel.com"),
+}
+# Domains that only ever serve customers' own portals, forms or widgets.
+PLATFORM_PRODUCT_DOMAINS = {"buildertrend.net", "managebuilding.com", "leadconnectorhq.com", "msgsndr.com"}
+# Vendors that give each customer a subdomain: acme.appfolio.com, acme.taxdome.com.
+PLATFORM_TENANT_DOMAINS = {"appfolio.com", "taxdome.com"}
+PLATFORM_PORTAL_SUBDOMAINS = {"app", "book", "online-booking", "client", "clienthub", "customer", "login",
+                              "portal", "my", "secure", "grow"}
+# A link here is marketing, a partner badge or a directory profile, not usage.
+PLATFORM_MARKETING_SUBDOMAINS = {"", "www", "go", "info", "blog", "help", "support", "learn", "network",
+                                 "community", "marketplace", "get", "pages", "resources", "status"}
 # Outdated email providers — digital laggard signal
 OUTDATED_EMAIL_DOMAINS = ("hotmail.com", "aol.com", "yahoo.com", "hotmail", "aol", "yahoo")
 # ── Review complaint keywords — negative review buying signal (SGW-949) ──
@@ -2018,6 +2049,33 @@ def _detect_markers(html_lower, marker_dict):
     return found
 
 
+_PLATFORM_URL_RE = re.compile(
+    r"(?:https?:)?//((?:[\w-]+\.)*)(" + "|".join(
+        re.escape(d) for ds in FIELD_PLATFORM_MARKERS.values() for d in ds) + r")(?![\w.-])", re.I)
+
+
+def _detect_platforms(pages, own_domain):
+    """Platforms a business visibly runs on (C9), from what its pages load or
+    link to. Scripts and iframes from a vendor count; so does a vendor product
+    URL inside an inline loader script. A plain link counts only when it goes to
+    a booking or customer-portal host, never to the vendor's own website."""
+    owner = {d: name for name, ds in FIELD_PLATFORM_MARKERS.items() for d in ds}
+    found = []
+    for page in pages:
+        for kind, chunks in (("src", page["srcs"]), ("inline", page["scripts"]), ("href", page["hrefs"])):
+            for m in _PLATFORM_URL_RE.finditer("\n".join(chunks).replace("\\/", "/")):
+                sub, domain = m.group(1).lower().rstrip("."), m.group(2).lower()
+                name = owner[domain]
+                if name in found or any(_strip_www(own_domain).endswith(d) for d in FIELD_PLATFORM_MARKERS[name]):
+                    continue
+                if (kind == "src" or domain in PLATFORM_PRODUCT_DOMAINS
+                        or sub not in PLATFORM_MARKETING_SUBDOMAINS
+                        and (kind == "inline" or domain in PLATFORM_TENANT_DOMAINS
+                             or sub in PLATFORM_PORTAL_SUBDOMAINS)):
+                    found.append(name)
+    return found
+
+
 def _extract_emails(html):
     """Phase 3: Extract email addresses from HTML. Looks at mailto: links first, then raw text."""
     emails = []
@@ -2246,7 +2304,7 @@ def _base_result(status, confidence, gaps):
             "platform": "Unknown" if status != "down" else "N/A",
             "words": 0, "phones": [],
             "has_crm": [], "has_analytics": [], "has_marketing_tools": [],
-            "has_booking_system": [], "emails": [],
+            "has_booking_system": [], "has_platform": [], "emails": [],
             "has_outdated_email": False, "has_fax": False, "socials": [],
             "block_rule": "", "address": "", "city": "", "state": "",
             "observed_at": datetime.now(timezone.utc).isoformat()}
@@ -2488,6 +2546,8 @@ def check_website(domain, trade=""):
             emails.append(e)
     has_fax = bool(re.search(r'fax[\s:.]*[\(\d]{1,2}[\d\s\-\.\/\(\)]{10,}', combined_lower))
 
+    platforms = _detect_platforms(pages, base)
+
     has_viewport = "viewport" in html_lower
     has_tel = "tel:" in combined_lower
     has_contact = ("contact" in combined_lower) or bool(sub_links)
@@ -2508,7 +2568,7 @@ def check_website(domain, trade=""):
     if not has_contact and not page_truncated: gaps.append("no contact page")
     if not has_viewport: gaps.append("not mobile-responsive")
     if _may_assert_gap(page_truncated, crm_tools):
-        gaps.append(TOOL_GAPS["no CRM"])
+        gaps.append(f"runs {', '.join(platforms)}" if platforms else TOOL_GAPS["no CRM"])
     if _may_assert_gap(page_truncated, marketing_tools):
         gaps.append(TOOL_GAPS["no marketing tools"])
     if _may_assert_gap(page_truncated, analytics_tools):
@@ -2569,7 +2629,7 @@ def check_website(domain, trade=""):
             "platform": platform, "words": words, "phones": page_phones,
             "has_crm": crm_tools, "has_analytics": analytics_tools,
             "has_marketing_tools": marketing_tools,
-            "has_booking_system": booking_tools, "emails": emails[:5],
+            "has_booking_system": booking_tools, "has_platform": platforms, "emails": emails[:5],
             "has_outdated_email": has_outdated_email, "has_fax": has_fax,
             "socials": socials[:6],
             "block_rule": "",
@@ -4465,6 +4525,7 @@ def _test_qc_fixes():
     _test_c10_service_area()
     _test_c4_entity_resolution()
     _test_c5_scoring_floor()
+    _test_c9_platforms()
 
 
 def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", truncated=False, **subpages):
@@ -4664,6 +4725,33 @@ def _test_c5_scoring_floor():
         got = qualify_lead({"trade": "Accounting", "phones": ["(951) 225-1131"], "own_domains": ["a.com"]},
                            {"status": status, "confidence": "low", "website_score": -1})
         assert got["score"] == 0 and got["tier"] == "Cold", f"C5 fail: {status} site scored {got['score']}"
+
+
+def _test_c9_platforms():
+    def got(html, **kw):
+        sq = _read_fake_site(_FILLER + html, **kw)
+        return sq["has_platform"], sq["has_booking_system"], sq["automation_gaps"]
+    plat, book, gaps = got("<script>(function(q,w){w.src='https://static.servicetitan.com/webscheduler/shim.js';})();</script>")
+    assert plat == ["ServiceTitan"] and book and "runs ServiceTitan" in gaps \
+        and not any("CRM" in g or "booking" in g for g in gaps), f"C9 fail: inline loader {plat} {book} {gaps}"
+    assert got('<script data-src="https://buildertrend.net/leads/contactforms/js/btClientContactForm.js"></script>')[0] \
+        == ["Buildertrend"], "C9 fail: lazy-loaded script"
+    plat, book, _ = got('<a href="https://book.housecallpro.com/book/Acme/1?v2=true">Book now</a>')
+    assert plat == ["Housecall Pro"] and book == ["Housecall Pro"], "C9 fail: booking link"
+    assert got("<script>ScheduleEngine.show()</script>")[1] == ["ScheduleEngine"], "C9 fail: ScheduleEngine"
+    assert got('<a href="https://acme.appfolio.com/connect/users/sign_in">Tenant login</a>')[0] == ["AppFolio"]
+    for no in ('<a href="https://www.servicetitan.com/">Powered by ServiceTitan</a>',
+               '<a href="https://buildertrend.com"><img src="https://buildertrend.com/logo.png" alt="Buildertrend"></a>',
+               '<a href="https://network.procore.com/p/acme">Procore profile</a>',
+               '<script>var links=["https:\\/\\/www.housecallpro.com\\/pro"]</script>',
+               "<p>We use Jobber and ServiceTitan.</p>"):
+        assert got(no)[0] == [], f"C9 fail: {no} read as usage"
+    assert got('<script src="https://static.procore.com/x.js"></script>', host="network.procore.com")[0] == [], \
+        "C9 fail: vendor's own site"
+    a = {"status": "up", "confidence": "high", "website_score": 5, "automation_gaps": []}
+    b = {"trade": "Painting", "phones": ["(951) 225-1131"], "own_domains": ["a.com"]}
+    assert qualify_lead(b, a)["score"] == qualify_lead(b, {**a, "has_platform": ["Jobber"]})["score"], \
+        "C9 fail: a platform changed the score"
 
 
 def _test_c1_retention_and_cache_safety():

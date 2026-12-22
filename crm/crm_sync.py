@@ -225,6 +225,8 @@ def research_body(rec: dict) -> str:
     if sq.get("load_signals"):
         for s in sq["load_signals"]:
             lines.append(f"- Load signal: {s.get('name')} (+{s.get('weight')}) — {s.get('reason')}")
+    if sq.get("has_platform"):
+        lines.append(f"- Runs on: {', '.join(sq['has_platform'])}")
     if sq.get("has_crm") or sq.get("has_booking_system"):
         lines.append(f"- Detected: CRM {sq.get('has_crm')} · booking {sq.get('has_booking_system')}")
     lines.append("")
