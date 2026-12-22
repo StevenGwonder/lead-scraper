@@ -1950,6 +1950,18 @@ def _block_rule(html_lower, words):
     return ""
 
 
+# Only the homepage HTML is searched for these tools, and a CRM usually leaves no
+# trace there, so the gap says what was observed and is never pitched as a fact.
+TOOL_GAPS = {"no CRM": "no CRM seen on homepage",
+             "no marketing tools": "no marketing tools seen on homepage",
+             "no analytics": "no analytics seen on homepage"}
+
+
+def _pitch_gaps(gaps):
+    """Gaps solid enough to say to a prospect."""
+    return [g for g in gaps or [] if not g.startswith(("no CRM", "no marketing", "runs "))]
+
+
 def _may_assert_gap(truncated, found_markers):
     """SGW-943: the PRESENT/ABSENT/UNKNOWN rule for tool detection, expressed
     once so the gap logic and its fixtures share one definition.
@@ -2498,11 +2510,11 @@ def check_website(domain, trade=""):
     if not has_contact and not page_truncated: gaps.append("no contact page")
     if not has_viewport: gaps.append("not mobile-responsive")
     if _may_assert_gap(page_truncated, crm_tools):
-        gaps.append("no CRM")
+        gaps.append(TOOL_GAPS["no CRM"])
     if _may_assert_gap(page_truncated, marketing_tools):
-        gaps.append("no marketing tools")
+        gaps.append(TOOL_GAPS["no marketing tools"])
     if _may_assert_gap(page_truncated, analytics_tools):
-        gaps.append("no analytics")
+        gaps.append(TOOL_GAPS["no analytics"])
 
     if words < 200:
         gaps.append(f"thin content ({words}w)")
@@ -2605,7 +2617,6 @@ def search_hiring_signals(biz_name, cache_key, cache):
         for r in results:
             title = (r.get("title", "") or "").lower()
             snippet = (r.get("content", "") or "").lower()
-            raw = f"{r.get('title') or ''} {r.get('content') or ''}"    # state codes need their capitals
             url = (r.get("url", "") or "").lower()
             combined = title + " " + snippet
 
@@ -2615,8 +2626,9 @@ def search_hiring_signals(biz_name, cache_key, cache):
             name_present = any(w in title or w in url for w in name_words) if name_words else (biz_name_lower[:6] in title or biz_name_lower[:6] in url)
             if not (has_verb and name_present):
                 continue
-            # SGW-864/865: skip sources about far-away cities (ZipRecruiter noise)
-            if _mentions_out_of_area(raw):
+            # C4: a posting about a namesake elsewhere is not evidence
+            match = _entity_match(cached, r)
+            if match == "reject":
                 continue
             # SGW-865: stale postings (2024 'Bookkeeper wanted') are not
             # evidence of hiring now. Only recent/undated signals count.
@@ -2626,12 +2638,15 @@ def search_hiring_signals(biz_name, cache_key, cache):
 
             hiring_found = True
             # T6: flag automatable role if mentioned
-            if AUTOMATABLE_ROLE_RE.search(combined):
+            roles = _phrase_hits(AUTOMATABLE_ROLE_RE, combined)
+            if roles and match == "strong":
                 role_match = True
             hiring_results.append({
                 "title": r.get("title", "")[:70],
-                "snippet": (r.get("content", "") or "")[:120],
+                "snippet": (r.get("content", "") or "")[:400],
                 "url": r.get("url", ""),
+                "roles": roles[:6],
+                "entity_match": match,
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "recency": recency,
                 # SGW-942 B2: pass the record's own domains so an unrecognised
@@ -2648,6 +2663,7 @@ def search_hiring_signals(biz_name, cache_key, cache):
         time.sleep(6)
 
     biz_entry = cache.setdefault("businesses", {}).setdefault(cache_key, {})
+    hiring_results.sort(key=lambda h: h["entity_match"] != "strong")    # keep the best under the cap
     biz_entry["hiring_signals"] = hiring_results[:5]
     biz_entry["hiring_checked"] = True
     biz_entry["hiring_checked_at"] = datetime.now(timezone.utc).isoformat()  # SGW-939 freshness
@@ -2689,8 +2705,9 @@ def search_review_signals(biz_name, cache_key, cache):
         # token. Kills cross-firm contamination from same-name companies.
         if name_words and not any(w in title or w in (r.get("url", "") or "").lower() for w in name_words):
             continue
-        # SGW-864/865: skip reviews about far-away cities (Yelp NYC noise)
-        if _mentions_out_of_area(f"{r.get('title') or ''} {r.get('content') or ''}"):
+        # C4: a review of a namesake elsewhere is not evidence
+        match = _entity_match(cached, r)
+        if match == "reject":
             continue
         # SGW-949 part A: complaint detection now uses phrase + proximity rules
         # instead of bare substring tokens. See _review_complaint_hits().
@@ -2718,6 +2735,7 @@ def search_review_signals(biz_name, cache_key, cache):
                 "snippet": (r.get("content", "") or "")[:400],
                 "url": r.get("url", ""),
                 "complaints": complaints,
+                "entity_match": match,
                 "is_review_like": bool(review_like),
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 # SGW-942 B2: same provenance rule as hiring signals — an
@@ -2732,26 +2750,28 @@ def search_review_signals(biz_name, cache_key, cache):
         cache["businesses"][cache_key] = {}
     # SGW-949 part A: `review_negative` is now DERIVED from the stored list that
     # corroborated() reads, so no record can ever be flagged and uncountable.
-    # If corroborated() says a complaint exists, the flag says so too.
+    # If corroborated() says a complaint exists, the flag says so too. Since C4
+    # both count only rows that are really about this business.
     #
     # The [:5] cap must not be able to sever the link again: keep every
     # complaint-bearing result, and fill the remaining slots with review-looking
     # context. Otherwise a complaint ranked 6th+ would set the flag and be
     # discarded by the slice — the exact defect this card exists to fix.
-    _complaint_rows = [r for r in review_results if r.get("complaints")]
+    _complaints = [r for r in review_results if r.get("complaints")]
     _context_rows = [r for r in review_results if not r.get("complaints")]
-    _stored = _complaint_rows + _context_rows[:max(0, 5 - len(_complaint_rows))]
+    _stored = _complaints + _context_rows[:max(0, 5 - len(_complaints))]
     cache["businesses"][cache_key]["review_signals"] = _stored
-    cache["businesses"][cache_key]["review_negative"] = bool(_complaint_rows)
+    negative = bool(_complaint_rows(cache["businesses"][cache_key]))
+    cache["businesses"][cache_key]["review_negative"] = negative
     cache["businesses"][cache_key]["review_checked"] = True
     cache["businesses"][cache_key]["review_checked_at"] = datetime.now(timezone.utc).isoformat()  # SGW-939 freshness
-    return bool(_complaint_rows)
+    return negative
 
 
-def corroborated(review_signals):
-    """T18: PRD §2b rule 7 — soft signal counts only when seen in ≥2 independent
-    sources or from a structured source. Tier-1 job postings are exempt (caller decides)."""
-    return sum(1 for r in review_signals if r.get("complaints")) >= 2
+def corroborated(complaint_rows):
+    """T18: PRD §2b rule 7 — a soft signal counts only when seen in ≥2 places.
+    Pass _complaint_rows(biz): rows about a namesake corroborate nothing."""
+    return sum(1 for r in complaint_rows if r.get("complaints")) >= 2
 
 
 def qualify_lead(biz, sq):
@@ -2844,11 +2864,12 @@ def qualify_lead(biz, sq):
     # ── NAMED PAIN (external signal — exempt from verified gate) ──
     # T18: require corroboration — complaint in ≥2 independent review results (PRD §2b rule 7)
     np_score = 0
-    review_signals = biz.get("review_signals", [])
-    if biz.get("review_negative") and corroborated(review_signals):
+    complaints = _complaint_rows(biz)
+    named_pain = corroborated(complaints)
+    if named_pain:
         np_score += NP["review_complaint"]
         reasons.append(f"customers report slow/no response — our exact pitch (+{NP['review_complaint']})")
-    elif biz.get("review_negative"):
+    elif complaints:
         reasons.append("single complaint mention — needs corroboration to score")
     breakdown["named_pain"] = min(np_score, NP["max"])
 
@@ -2857,16 +2878,8 @@ def qualify_lead(biz, sq):
     # business's OWN site is hard proof; an aggregator echo (ZipRecruiter etc.)
     # is weak and gets halved so it can't fake a retainer budget.
     gb = 0
-    hiring_role_match = biz.get("hiring_role_match", False)
-    hiring_signals = biz.get("hiring_signals", [])
-    # NWP-LEAD-15/18: a role posting found on the prospect's OWN careers page
-    # (check_website) is first-party hard evidence and is preferred over the
-    # search-derived signals, which are mostly job-board echoes. Promote it into
-    # the same shape the weighting below already understands.
-    own_careers = sq.get("own_site_hiring") or None
-    if own_careers:
-        hiring_role_match = hiring_role_match or True
-        hiring_signals = list(hiring_signals) + [own_careers]
+    # Only postings that are really this business's count (see _entity_match).
+    hiring_signals, hiring_role_match = _hiring_facts({**biz, "site_quality": sq})
     strong_hiring = any(s.get("source_kind") == "own_site" for s in hiring_signals) if hiring_signals else False
     if hiring_role_match:
         if strong_hiring:
@@ -2937,6 +2950,13 @@ def qualify_lead(biz, sq):
     if not verified and status not in ("down", "blocked"):
         reasons.append("site unverified — scored on external signals only")
 
+    unconfirmed = [r for k in ("hiring_signals", "review_signals") for r in biz.get(k) or []
+                   if isinstance(r, dict) and (k == "hiring_signals" or r.get("complaints"))
+                   and (r.get("entity_match") or _entity_match(biz, r)) == "weak"]
+    if unconfirmed:
+        reasons.append(f"{len(unconfirmed)} search mention(s) of hiring/complaints not confirmed "
+                       "as this business — not scored")
+
     # ── TOTAL ──
     total = (breakdown["repetitive_work"] + breakdown["named_pain"] +
              breakdown["growth_budget"] + breakdown["digital_footing"])
@@ -2951,7 +2971,7 @@ def qualify_lead(biz, sq):
     #   capacity    — ability/willingness to pay (hiring, size, budget proxy) (0-10)
     #   actionability — can we reach them + evidence confidence (0-10)
     pain_dim = min(10, breakdown["named_pain"] // 2)
-    if pain_dim == 0 and biz.get("review_negative"):
+    if pain_dim == 0 and complaints:
         pain_dim = 2  # uncorroborated complaint = weak signal, not zero
     fit_dim = 0
     if verified:
@@ -2978,7 +2998,7 @@ def qualify_lead(biz, sq):
         action_dim += 5
     if verified:
         action_dim += 3
-    if any(biz.get(k) for k in ("review_negative", "hiring_role_match", "hiring_signals")):
+    if complaints or hiring_signals:
         action_dim += 2
     dimensions = {
         "fit": fit_dim,
@@ -2997,7 +3017,7 @@ def qualify_lead(biz, sq):
     # (the load came from the page) AND enough of it to be meaningful.
     _observed_load = verified and breakdown["repetitive_work"] >= LOAD_HOT_MIN
     hot_qualifier = (
-        (biz.get("review_negative") and corroborated(review_signals))
+        named_pain
         or hiring_role_match
         or (trade in ADMIN_TRADES and verified)
         or _observed_load
@@ -3015,7 +3035,7 @@ def qualify_lead(biz, sq):
 
     # Unverified: site unreadable + no external signals + not contactable → quarantine
     if (status in ("down", "blocked", "unknown")
-            and not biz.get("review_negative")
+            and not complaints
             and not hiring_signals
             and not contactable):
         tier = "Unverified"
@@ -3038,8 +3058,8 @@ def qualify_lead(biz, sq):
         "site_stale": bool(site_age_days is not None and site_age_days > 21),
         "signals": {
             "hiring": len(hiring_signals),
-            "reviews": len(review_signals),
-            "review_complaints_corroborated": bool(biz.get("review_negative") and corroborated(review_signals)),
+            "reviews": len(_strong_rows(biz, "review_signals")),
+            "review_complaints_corroborated": named_pain,
         },
         "confidence": ("high" if verified else
                        "low" if status in ("down", "blocked", "unknown") else "medium"),
@@ -3140,8 +3160,8 @@ def _ai_review_prompt(biz):
     implementation tool is chosen AFTER diagnosis, never AI-first."""
     sq = biz.get("site_quality") or {}
     ls = biz.get("lead_score") or {}
-    hs = biz.get("hiring_signals") or []
-    rs = biz.get("review_signals") or []
+    hs = _strong_rows(biz, "hiring_signals")
+    rs = _strong_rows(biz, "review_signals")
     evidence_lines = [
         f"- name: {biz.get('name', '')}",
         f"- trade: {biz.get('trade', '')}",
@@ -3426,7 +3446,7 @@ def _test_qualify_lead():
     # T4: high score but no contact → Cold
     r4 = qualify_lead({"trade": "Accounting", "phones": [], "own_domains": ["a.com"],
                         "review_negative": True, "hiring_role_match": True,
-                        "hiring_signals": [{"title": "x"}]},
+                        "hiring_signals": [{"title": "Receptionist", "entity_match": "strong"}]},
                        {"status": "up", "confidence": "high", "website_score": 1,
                         "automation_gaps": [], "emails": []})
     assert r4["tier"] == "Cold", f"T4 fail: no-contact high-score → {r4['tier']}"
@@ -3443,8 +3463,8 @@ def _test_qualify_lead():
     r6 = qualify_lead({"trade": "Accounting", "phones": ["(951) 555-0001"],
                         "own_domains": ["c.com"], "review_negative": True,
                         "review_signals": [
-                            {"complaints": ["slow"], "title": "r1"},
-                            {"complaints": ["no response"], "title": "r2"},
+                            {"complaints": ["slow"], "title": "r1", "entity_match": "strong"},
+                            {"complaints": ["no response"], "title": "r2", "entity_match": "strong"},
                         ],
                         "hiring_signals": [], "hiring_role_match": False},
                        {"status": "up", "confidence": "high", "website_score": 2,
@@ -3454,7 +3474,7 @@ def _test_qualify_lead():
     # T18: single complaint (no corroboration) does NOT earn named_pain points
     r7 = qualify_lead({"trade": "Accounting", "phones": ["(951) 555-0001"],
                         "own_domains": ["d.com"], "review_negative": True,
-                        "review_signals": [{"complaints": ["slow"], "title": "r1"}],
+                        "review_signals": [{"complaints": ["slow"], "title": "r1", "entity_match": "strong"}],
                         "hiring_signals": [], "hiring_role_match": False},
                        {"status": "up", "confidence": "high", "website_score": 2,
                         "automation_gaps": [], "emails": []})
@@ -3503,12 +3523,12 @@ def _test_qualify_lead():
     # SGW-866: weak (aggregator-echo) hiring scores less than own-site hiring
     r9a = qualify_lead({"trade": "Accounting", "phones": ["(951) 555-0001"],
                          "own_domains": ["f.com"], "hiring_role_match": True,
-                         "hiring_signals": [{"source_kind": "own_site", "title": "x"}],
+                         "hiring_signals": [{"source_kind": "own_site", "title": "Receptionist", "entity_match": "strong"}],
                          "review_negative": False, "review_signals": []},
                         {"status": "up", "confidence": "high", "website_score": 3, "automation_gaps": [], "emails": []})
     r9b = qualify_lead({"trade": "Accounting", "phones": ["(951) 555-0001"],
                          "own_domains": ["g.com"], "hiring_role_match": True,
-                         "hiring_signals": [{"source_kind": "job_board", "title": "x"}],
+                         "hiring_signals": [{"source_kind": "job_board", "title": "Receptionist", "entity_match": "strong"}],
                          "review_negative": False, "review_signals": []},
                         {"status": "up", "confidence": "high", "website_score": 3, "automation_gaps": [], "emails": []})
     assert r9a["breakdown"]["growth_budget"] > r9b["breakdown"]["growth_budget"], \
@@ -3833,7 +3853,8 @@ def _test_qualify_lead():
         assert "\x08" not in _t[1], f"NWP-LEAD-18 fail: {_n} pattern has a literal backspace"
         re.compile(_t[1])
 
-    p = pitch_for({"trade": "Accounting", "review_negative": True})
+    p = pitch_for({"trade": "Accounting", "review_signals": [
+        {"complaints": ["no response"], "entity_match": "strong"}] * 2})
     assert "miss" in p, f"research fail: pitch not outcome-first ({p})"
     p2 = pitch_for({"trade": "Law Office"})
     assert "billable" in p2, f"research fail: admin pitch not outcome-first ({p2})"
@@ -4437,6 +4458,7 @@ def _test_qc_fixes():
     _test_c2_block_rules()
     _test_c3_visible_text()
     _test_c10_service_area()
+    _test_c4_entity_resolution()
 
 
 def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", truncated=False, **subpages):
@@ -4552,6 +4574,70 @@ def _test_c10_service_area():
     # discovery reaches every city of the regions it names
     queries = " | ".join(q for g in TRADE_GROUPS for k, v in g.items() if k[0] != "_" for q in v)
     assert len(TRADE_GROUPS) == 16 and all(c in queries for r in DISCOVERY_REGIONS for c in r)
+
+
+def _test_c4_entity_resolution():
+    def match(name, host, title, snippet="", url="https://example.org/x", phones=("(951) 225-1131",)):
+        return _entity_match({"name": name, "own_domains": [host], "phones": list(phones)},
+                             {"title": title, "snippet": snippet, "url": url})
+    trust = ("Trust Company", "trustuscompany.com")
+    jensen = ("Jensen Property Management", "jensenpropertymanagement.biz")
+    alhambra = ("Landscape Architects-The Alhambra Group", "alhambragroup.net")
+    for want, args, kw in (
+            ("reject", (*trust, "Trust Company of Oklahoma", "a financial planner in Tulsa, Oklahoma, United States"), {}),
+            ("reject", (*trust, "Alta Trust Company - 138 Reviews - Finance in Lone Tree, CO - Birdeye"), {}),
+            ("reject", (*jensen, "Now Hiring 26 Property Management Assistant Jobs, Employment in Jensen",
+                        "jobs available in Jensen Beach, FL on Indeed.com"), {}),
+            ("reject", (*alhambra, "Cad Drafter Jobs in Alhambra, CA (NOW HIRING) - ZipRecruiter"), {}),
+            ("reject", (*alhambra, "Overrated - Review of The Alhambra, Granada, Spain - Tripadvisor"), {}),
+            ("reject", ("Plumb Doc", "calltheplumbdoc.com", "Plumb Doc Inc", "a plumber in Ontario, Canada"), {}),
+            ("strong", (*trust, "Reviews", "Contact trustuscompany.com for details"), {}),
+            ("strong", (*trust, "About us"), {"url": "https://www.trustuscompany.com/reviews"}),
+            ("strong", (*trust, "Trust Company", "Call (951) 225-1131 today"), {}),
+            ("strong", (*jensen, "Jensen Property Management - Murrieta, CA - Yelp"), {}),
+            ("strong", ("Temecula Carpet Cleaners 951-482-7840 Best Carpet Cleaning", "temeculacarpetcleaners.com",
+                        "Temecula Carpet Cleaners — Dry Cleaning in Temecula, CA"), {}),
+            ("weak", (*jensen, "Jensen Property Management reviews"), {}),
+            ("weak", (*jensen, "Property Management jobs in Murrieta, CA"), {}),
+            ("weak", (*jensen, "Jensen Smith, Murrieta"), {})):
+        assert match(*args, **kw) == want, f"C4 fail: {args[2]!r} -> {match(*args, **kw)}, want {want}"
+
+    # only strong complaints score, qualify and get pitched
+    sq = {"status": "up", "confidence": "high", "website_score": 5,
+          "automation_gaps": ["no CRM", "no marketing tools", "no analytics"]}
+
+    def biz(kind, n=2):
+        return {"name": "Acme Fiduciary", "trade": "Accounting", "phones": ["(951) 225-1131"],
+                "own_domains": ["acmefid.com"], "review_negative": True, "eligibility_state": "eligible",
+                "review_signals": [{"title": "t", "complaints": ["no response"], "entity_match": kind}] * n,
+                "site_quality": sq}
+    for kind, n, points in (("strong", 2, 25), ("strong", 1, 0), ("weak", 3, 0), ("reject", 3, 0)):
+        b = biz(kind, n)
+        assert qualify_lead(b, sq)["breakdown"]["named_pain"] == points, f"C4 fail: {n} {kind} complaints"
+        b["lead_score"] = qualify_lead(b, sq)
+        said = pitch_for(b) + _weekly_card_html(b, 1) + " ".join(_weekly_fallback_draft(b))
+        assert bool(re.search(r"slow (?:to )?respon|slow/no", said)) is bool(points), \
+            f"C4 fail: {n} {kind} complaints in the pitch"
+        assert not re.search(r"no (?:CRM|marketing tools)", said), "C4 fail: tool guess in the pitch"
+    # a namesake's posting is no hiring evidence; the new searches store the verdict
+    import unittest.mock as mock
+    hits = [{"title": "Acme Fiduciary now hiring receptionist - Dallas, TX", "content": "", "url": "https://j.com/1"},
+            {"title": "Acme Fiduciary now hiring", "content": "front desk", "url": "https://j.com/2"},
+            {"title": "Acme Fiduciary now hiring", "content": "Dispatcher, Murrieta, CA", "url": "https://j.com/3"}]
+    c = {"businesses": {"k": {k: v for k, v in biz("weak", 0).items() if k != "review_signals"}}}
+    with mock.patch.dict(globals(), {"searx_search": lambda *a, **k: hits}), mock.patch.object(time, "sleep"):
+        search_hiring_signals("Acme Fiduciary", "k", c)
+    got = c["businesses"]["k"]
+    assert got["hiring_role_match"] and {h["entity_match"] for h in got["hiring_signals"]} == {"strong", "weak"} \
+        and got["hiring_signals"][0]["entity_match"] == "strong", f"C4 fail: stored rows {got['hiring_signals']}"
+    # cached gap wording and stamps are migrated on load
+    with _scratch_files():
+        save_cache({"businesses": {"k": {**biz("strong"), "lead_score": {}, "last_seen": "2999", "first_seen": "2999",
+                                         "review_signals": [{"title": "Trust of Tulsa, OK", "url": "", "snippet": "",
+                                                             "complaints": ["rude"]}] * 2}}})
+        k = load_cache()["businesses"]["k"]
+    assert k["review_negative"] is False and k["review_signals"][0]["entity_match"] == "reject"
+    assert k["site_quality"]["automation_gaps"][0] == "no CRM seen on homepage", "C4 fail: gap wording"
 
 
 def _test_c1_retention_and_cache_safety():
@@ -4800,6 +4886,10 @@ def load_cache():
                 if not isinstance(sig, dict):
                     continue
                 sig["source_kind"] = _evidence_source_kind(sig.get("url", ""), ods)
+        _stamp_entity_matches(biz)
+        sq = biz.get("site_quality") or {}
+        if sq.get("automation_gaps"):
+            sq["automation_gaps"] = [TOOL_GAPS.get(g, g) for g in sq["automation_gaps"]]
         if biz.get("hiring_signals") or biz.get("review_signals"):
             # score depends on source_kind — recompute on next qualify
             if isinstance(biz.get("lead_score"), dict):
@@ -5264,13 +5354,14 @@ def pitch_for(biz):
     (process change, existing software, automation, AI) is chosen AFTER
     diagnosis. ponytail: priority table, first match wins."""
     trade = biz.get("trade", "")
-    if biz.get("review_negative"):
+    hiring, role = _hiring_facts(biz)
+    if corroborated(_complaint_rows(biz)):
         return "never miss another intake call — customers say you're slow to respond, we fix that"
-    if biz.get("hiring_role_match"):
+    if role:
         return "the role you're hiring for is eating your margins — we take that workload off your plate"
     if trade in ADMIN_TRADES:
         return "stop letting intake fall through the cracks — your staff gets their time back for billable work"
-    if biz.get("hiring_signals"):
+    if hiring:
         return "the workload behind that job posting is the real cost — we remove it before you pay the salary"
     sq = biz.get("site_quality") or {}
     gaps = sq.get("automation_gaps", [])
@@ -5637,9 +5728,8 @@ def _weekly_has_evidence(biz):
     shell records with nothing observed from filling the brief."""
     sq = biz.get("site_quality") or {}
     phones, emails = _weekly_contact_paths(biz)
-    return bool(phones or emails or sq.get("automation_gaps")
-                or biz.get("hiring_signals") or biz.get("hiring_role_match")
-                or biz.get("review_signals") or biz.get("review_negative"))
+    return bool(phones or emails or _pitch_gaps(sq.get("automation_gaps"))
+                or _hiring_facts(biz)[0] or _strong_rows(biz, "review_signals"))
 
 
 def _weekly_evidence_signals(biz):
@@ -5652,13 +5742,14 @@ def _weekly_evidence_signals(biz):
         sigs.append((f"phone contact captured ({phones[0]})", "phones"))
     if biz.get("own_domains"):
         sigs.append((f"verified own website ({biz['own_domains'][0]})", "own_domains"))
-    for g in sq.get("automation_gaps", [])[:3]:
-        sigs.append((f"missing {g}", "site_quality"))
-    if biz.get("hiring_role_match"):
+    for g in _pitch_gaps(sq.get("automation_gaps"))[:3]:
+        sigs.append((g, "site_quality"))
+    hiring, role = _hiring_facts(biz)
+    if role:
         sigs.append(("hiring an automatable intake/scheduling role", "hiring"))
-    elif biz.get("hiring_signals"):
-        sigs.append((f"hiring evidence ({len(biz['hiring_signals'])} posting(s))", "hiring"))
-    if biz.get("review_negative"):
+    elif hiring:
+        sigs.append((f"hiring evidence ({len(hiring)} posting(s))", "hiring"))
+    if corroborated(_complaint_rows(biz)):
         sigs.append(("reviewers mention slow/no response", "reviews"))
     if sq.get("has_fax"):
         sigs.append(("fax number on site — paper-based intake", "paper_signals"))
@@ -5699,10 +5790,10 @@ def _weekly_hypothesis(biz):
     """Deterministic bottleneck hypothesis — ALWAYS explicitly labeled as
     hypothesis (SGW-940 contract style). Derived from top captured signal."""
     sq = biz.get("site_quality") or {}
-    gaps = sq.get("automation_gaps", [])
-    if biz.get("review_negative"):
+    gaps = _pitch_gaps(sq.get("automation_gaps"))
+    if corroborated(_complaint_rows(biz)):
         return "hypothesis: intake calls are not answered fast enough, so prospects give up before booking"
-    if biz.get("hiring_role_match"):
+    if _hiring_facts(biz)[1]:
         return "hypothesis: intake/scheduling workload outgrew the team, hence the new hire"
     if any(g in gaps for g in ("no booking system", "no booking/chat system")):
         return "hypothesis: calls outside office hours go unanswered — no self-serve booking exists"
@@ -5719,10 +5810,10 @@ def _weekly_impact(biz):
     """Plain-language likely business impact — grounded in captured signals
     only; never invents revenue/volume numbers."""
     sq = biz.get("site_quality") or {}
-    gaps = sq.get("automation_gaps", [])
-    if biz.get("review_negative"):
+    gaps = _pitch_gaps(sq.get("automation_gaps"))
+    if corroborated(_complaint_rows(biz)):
         return "Slow response costs repeat business and referrals — each unanswered intake is a lost job."
-    if biz.get("hiring_role_match"):
+    if _hiring_facts(biz)[1]:
         return "A full-time hire for intake/scheduling work is salary spent on work automation can absorb."
     if any(g in gaps for g in ("no booking system", "no booking/chat system")):
         return "Calls outside office hours go to voicemail — jobs that were never booked are lost revenue."
@@ -5739,21 +5830,21 @@ def _weekly_fallback_draft(biz):
     signals. Reuses the same signal ordering as pitch_for() so the email
     and phone angle agree. Returns (subject, body)."""
     sq = biz.get("site_quality") or {}
-    gaps = sq.get("automation_gaps", [])
+    gaps = _pitch_gaps(sq.get("automation_gaps"))
     name = biz.get("name", "your business")
-    if biz.get("review_negative"):
+    if corroborated(_complaint_rows(biz)):
         return (f"slow response time — {name}",
                 "Hello,\n\nYour reviews mention slow response — that is missed intake, "
                 "and it costs jobs before you ever see them. We find and fix the "
                 "bottleneck so every call gets handled.\n\nWorth a 15-minute look? "
                 "Reply and I'll send what we'd change first.\n— North Web Pro")
-    if biz.get("hiring_role_match"):
+    if _hiring_facts(biz)[1]:
         return (f"the role you're hiring for — {name}",
                 "Hello,\n\nThe position you're hiring for is largely intake/scheduling "
                 "work we can take off your plate before you pay the salary. "
                 "That frees the budget for the role you actually need.\n\n"
                 "15 minutes this week?\n— North Web Pro")
-    if biz.get("hiring_signals"):
+    if _hiring_facts(biz)[0]:
         return (f"the workload behind the posting — {name}",
                 "Hello,\n\nYou're hiring, which means the current workload already "
                 "outpaces the team. We remove the manual intake/admin part so the "
@@ -5776,7 +5867,7 @@ def _weekly_fallback_draft(biz):
                 "handles itself.\n\n— North Web Pro")
     if gaps:
         return (f"what we noticed on your site — {name}",
-                f"Hello,\n\nYour site is missing {' and '.join(gaps[:2])} — each one "
+                f"Hello,\n\nWhat we saw on your site: {' and '.join(gaps[:2])}. Each one "
                 "is a place where work lands on your staff. We find and remove that "
                 "drag.\n\n— North Web Pro")
     return (f"every missed call — {name}",
@@ -6060,6 +6151,119 @@ TRADE_IDENTITY_STOPWORDS = {
     "health", "life", "home", "auto", "commercial", "personal", "general",
     "liability", "workers", "compensation", "medicare", "renters", "rental",
 }
+
+
+# ── ENTITY RESOLUTION (QC 2026-12-21, C4) ──────────────────────────────
+# Search results for "<name> reviews" are mostly about namesakes: the engine
+# told a Temecula fiduciary its customers complain, on the strength of Trust
+# Company of Oklahoma. Every stored review/hiring row carries an entity_match:
+#   strong  the business's own domain or phone, or its full distinctive name
+#           together with a place in our service area
+#   reject  about another state, country or out-of-area city, and no local one
+#   weak    anything else: kept and shown, never scored, never pitched
+IDENTITY_NOISE = GENERIC_NAME_TOKENS | TRADE_IDENTITY_STOPWORDS | {
+    w for c in LOCAL_CITIES for w in c.split()} | {
+    "pros", "pro", "best", "top", "care", "center", "custom", "design", "plus", "valley",
+    "inland", "empire", "socal", "southern", "north", "south", "east", "west", "county", "city",
+    "new", "all", "one", "first", "contractor", "contractors", "contracting", "construction",
+    "builders", "remodeling", "concrete", "fence", "fencing", "jobs", "careers", "now", "hiring",
+    "free", "estimate", "welcome", "near", "location", "excavation", "commercial", "residential",
+    "injury", "accident", "divorce", "bankruptcy", "criminal", "defense", "immigration", "planning",
+    "litigation", "trial", "probate", "payroll", "marketing", "charger", "installation",
+    "installers", "installer", "roof", "roofs", "windshield", "lawn", "garden", "patio",
+    "driveway", "driveways", "trimming", "leak", "detection", "heater", "panel", "panels",
+    "lighting", "manager", "managers", "properties", "rentals", "homes", "house", "owner",
+    "master", "check", "mobile", "estimates", "recruitment",
+}
+_OTHER_PLACE_RE = re.compile(
+    r"[a-z.],\s*(?:" + "|".join(US_STATES) + r")\b"
+    r"|(?:,\s*|\b(?:in|of|across)\s+)(?:" + "|".join(s.title() for s in US_STATES.values()) + r")\b"
+    r"|\b(?:Canada|United Kingdom|England|Scotland|Australia|New Zealand|Ireland|Spain|India"
+    r"|Philippines|South Africa|Nigeria)\b")
+
+
+def _squeeze(text):
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+def _name_words(text):
+    return re.findall(r"[a-z0-9]+", re.sub(r"['\u2019]", "", (text or "").lower()))
+
+
+def _names_business(biz, title, text):
+    """True when a row carries the business's full distinctive name."""
+    title_sq = _squeeze(title)
+    for d in biz.get("own_domains") or []:
+        stem = _squeeze(_strip_www(d).rsplit(".", 1)[0])
+        rest = stem
+        for w in sorted(IDENTITY_NOISE, key=len, reverse=True):
+            if len(w) > 3:
+                rest = rest.replace(w, "")
+        if len(stem) >= 8 and (title_sq.startswith(stem) or len(rest) >= 4 and stem in _squeeze(text)):
+            return True
+    name = _name_words(biz.get("name"))
+    tokens = [w for w in name if len(w) >= 3 and not w.isdigit() and w not in IDENTITY_NOISE]
+    words = _name_words(text)
+    if len(tokens) >= 2:
+        return set(tokens) <= set(words)
+    if tokens and len(tokens[0]) >= 5 and len(name) >= 2:
+        # one distinctive word is not a name: "Jensen Beach" is not Jensen
+        # Property Management, so its neighbour must be there too
+        return bool(set(zip(name, name[1:])) & {p for p in zip(words, words[1:]) if tokens[0] in p})
+    return not tokens and len("".join(name)) >= 12 and title_sq.startswith("".join(name))
+
+
+def _entity_match(biz, row):
+    """Is this search row about this business? 'strong' | 'weak' | 'reject'."""
+    url = urllib.parse.unquote_plus(str(row.get("url") or ""))
+    text = f"{row.get('title') or ''} {row.get('snippet') or row.get('content') or ''}"
+    domains = [_strip_www(d) for d in biz.get("own_domains") or [] if d]
+    if _evidence_source_kind(url, domains) == "own_site" or any(
+            re.search(rf"(?<![\w.-]){re.escape(d)}(?![\w-])", text, re.I) for d in domains):
+        return "strong"
+    phones = {re.sub(r"\D", "", p)[-10:] for p in biz.get("phones") or []}
+    if phones & {re.sub(r"\D", "", m)[-10:] for m in re.findall(r"\(?\d{3}\)?[\s.-]*\d{3}[\s.-]*\d{4}", text)}:
+        return "strong"
+    path = re.sub(r"[-_/+=&?]+", " ", url.split("//")[-1].partition("/")[2])
+    where = f"{text} . {path}"
+    local, foreign = _geo_mentions(where)
+    if local:
+        return "strong" if _names_business(biz, row.get("title"), f"{text} {url}") else "weak"
+    return "reject" if foreign or _OTHER_PLACE_RE.search(where) else "weak"
+
+
+def _strong_rows(biz, key):
+    """Rows of hiring_signals/review_signals that are really about this business."""
+    return [r for r in biz.get(key) or [] if isinstance(r, dict)
+            and (r.get("entity_match") or _entity_match(biz, r)) == "strong"]
+
+
+def _complaint_rows(biz):
+    return [r for r in _strong_rows(biz, "review_signals") if r.get("complaints")]
+
+
+def _hiring_facts(biz):
+    """(postings that are really this business's, any for an automatable role?)
+
+    A role found on the business's own careers page (check_website) is
+    first-party evidence and counts alongside the search rows."""
+    rows = _strong_rows(biz, "hiring_signals")
+    own = (biz.get("site_quality") or {}).get("own_site_hiring")
+    role = any(r.get("roles") or AUTOMATABLE_ROLE_RE.search(f"{r.get('title')} {r.get('snippet')}")
+               for r in rows)
+    return rows + ([own] if own else []), bool(role or own)
+
+
+def _stamp_entity_matches(biz):
+    """Re-derive entity_match and the two flags built on it (append-compatible)."""
+    for key in ("hiring_signals", "review_signals"):
+        for r in biz.get(key) or []:
+            if isinstance(r, dict):
+                r["entity_match"] = _entity_match(biz, r)
+    if "review_signals" in biz:
+        biz["review_negative"] = bool(_complaint_rows(biz))
+    if "hiring_signals" in biz:
+        biz["hiring_role_match"] = _hiring_facts(biz)[1]
 
 
 def _record_richness(biz):

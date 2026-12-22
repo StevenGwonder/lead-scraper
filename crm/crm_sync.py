@@ -144,7 +144,10 @@ def build_pitch(rec: dict) -> str:
     trade = rec.get("trade") or "Local business"
     sq = rec.get("site_quality") or {}
     ls = rec.get("lead_score") or {}
-    gaps = sq.get("automation_gaps") or []
+    # A CRM or mailing tool rarely shows on a homepage, so its absence there is not
+    # something to tell a prospect. "runs <platform>" is context, not a gap.
+    gaps = [g for g in sq.get("automation_gaps") or []
+            if not g.startswith(("no CRM", "no marketing", "runs "))]
     reasons = [re.sub(r"\s*\(\+?\d+\)\s*$", "", r).strip() for r in (ls.get("reasons") or [])]
     bits = []
     if gaps:
@@ -154,6 +157,12 @@ def build_pitch(rec: dict) -> str:
     if not bits:
         bits.append("local lead, review before outreach")
     return f"{trade} — {'; '.join(bits)}"
+
+
+def unconfirmed(row: dict) -> str:
+    """Search rows the engine could not tie to this business are shown, labelled."""
+    match = row.get("entity_match")
+    return "" if match in (None, "strong") else " _(not confirmed as this business)_"
 
 
 def build_evidence(rec: dict) -> str:
@@ -225,14 +234,14 @@ def research_body(rec: dict) -> str:
     rs = rec.get("review_signals") or []
     if hs:
         for h in hs[:5]:
-            lines.append(f"- Hiring: [{h.get('title', 'job')}]({h.get('url', '')})")
+            lines.append(f"- Hiring: [{h.get('title', 'job')}]({h.get('url', '')}){unconfirmed(h)}")
     else:
         lines.append("- Hiring: none found")
     if rs:
         lines.append(f"- Reviews: {len(rs)} source(s)")
         for r in rs[:5]:
             comp = r.get("complaints") or []
-            lines.append(f"  - [{r.get('title', 'review')}]({r.get('url', '')})" + (f" — complaints: {comp}" if comp else ""))
+            lines.append(f"  - [{r.get('title', 'review')}]({r.get('url', '')})" + (f" — complaints: {comp}" if comp else "") + unconfirmed(r))
     else:
         lines.append("- Reviews: none found")
     lines.append("")
