@@ -1438,8 +1438,6 @@ SCORING = {
     },
     "digital_footing": {        # T2: Enough maturity to integrate with? Real gaps?
         "max": 15,
-        "site_down": 3,                 # T2: cap — down alone can never reach Hot
-        "site_blocked": 5,              # T2: cap — blocked alone can never reach Hot
         "ws_low": 15,                   # website_score <= 1 (verified site)
         "ws_2": 8,
         "ws_3": 4,
@@ -2881,6 +2879,15 @@ def qualify_lead(biz, sq):
     # Only postings that are really this business's count (see _entity_match).
     hiring_signals, hiring_role_match = _hiring_facts({**biz, "site_quality": sq})
     strong_hiring = any(s.get("source_kind") == "own_site" for s in hiring_signals) if hiring_signals else False
+    # Trade prior: operational complexity proxy — only when we read the site (T13).
+    # It is a floor: weak hiring evidence must never leave a business below what
+    # its trade alone would have earned (39-point leads were stuck there).
+    trade_prior, prior_reason = 0, ""
+    if verified and trade in ADMIN_TRADES:
+        trade_prior, prior_reason = GB["trade_admin"], "admin/ops trade"
+    elif verified and trade in SCORING["appointment_trades"]:
+        trade_prior, prior_reason = GB["trade_appt"], "appointment trade"
+    prior_reason += f" — budget proxy (+{trade_prior})"
     if hiring_role_match:
         if strong_hiring:
             gb += GB["automatable_role"]
@@ -2895,14 +2902,13 @@ def qualify_lead(biz, sq):
         else:
             gb += GB["generic_hiring_weak"]
             reasons.append(f"generic hiring signal — no own-site proof (+{GB['generic_hiring_weak']})")
+        if gb < trade_prior:
+            gb = trade_prior
+            reasons[-1] = f"generic hiring signal, scored as {prior_reason}"
     elif verified:
-        # Trade prior: operational complexity proxy — only when we read the site (T13)
-        if trade in ADMIN_TRADES:
-            gb += GB["trade_admin"]
-            reasons.append(f"admin/ops trade — budget proxy (+{GB['trade_admin']})")
-        elif trade in SCORING["appointment_trades"]:
-            gb += GB["trade_appt"]
-            reasons.append(f"appointment trade — budget proxy (+{GB['trade_appt']})")
+        if trade_prior:
+            gb += trade_prior
+            reasons.append(prior_reason)
         # NWP-LEAD-18: observed multi-site / multi-line scale is budget evidence
         # for trades with no prior at all (construction). Tier-1 of the ICP per
         # AGENTS.md §2. Deliberately in the `elif` chain: a business WITH hiring
@@ -2920,14 +2926,13 @@ def qualify_lead(biz, sq):
     # LOAD in repetitive_work (see below), where it cannot be erased.
     breakdown["growth_budget"] = min(gb, GB["max"])
 
-    # ── DIGITAL FOOTING (T2: down/blocked capped low; verified earns full range) ──
+    # ── DIGITAL FOOTING (only a site we actually read can earn anything here) ──
     df = 0
-    if status == "down":
-        df += DF["site_down"]
-        reasons.append(f"site appears down (+{DF['site_down']})")
-    elif status == "blocked":
-        df += DF["site_blocked"]
-        reasons.append(f"site bot-protected (+{DF['site_blocked']})")
+    # C5: a down or blocked site earns nothing. We could not observe it, and
+    # AGENTS.md §1b scores UNKNOWN at zero.
+    if status in ("down", "blocked"):
+        reasons.append("site appears down — not scored" if status == "down"
+                       else "site bot-protected — not scored")
     elif verified:
         ws = sq.get("website_score", -1)
         if ws <= 1:
@@ -4459,6 +4464,7 @@ def _test_qc_fixes():
     _test_c3_visible_text()
     _test_c10_service_area()
     _test_c4_entity_resolution()
+    _test_c5_scoring_floor()
 
 
 def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", truncated=False, **subpages):
@@ -4638,6 +4644,26 @@ def _test_c4_entity_resolution():
         k = load_cache()["businesses"]["k"]
     assert k["review_negative"] is False and k["review_signals"][0]["entity_match"] == "reject"
     assert k["site_quality"]["automation_gaps"][0] == "no CRM seen on homepage", "C4 fail: gap wording"
+
+
+def _test_c5_scoring_floor():
+    up = {"status": "up", "confidence": "high", "website_score": 5, "automation_gaps": []}
+
+    def growth(trade, sq=up, **row):
+        rows = [{"title": "Now hiring", "url": "https://j.com/1", "entity_match": "strong", **row}] if row else []
+        return qualify_lead({"trade": trade, "phones": ["(951) 225-1131"], "own_domains": ["a.com"],
+                             "hiring_signals": rows}, sq)["breakdown"]["growth_budget"]
+    job = {"source_kind": "job_board"}
+    for trade, prior in (("Accounting", 8), ("Plumbing", 5), ("Painting", 0)):
+        assert growth(trade) == prior, f"C5 fail: {trade} prior {growth(trade)}"
+        assert growth(trade, **job) == max(prior, 6), f"C5 fail: weak hiring under the {trade} prior"
+    assert growth("Accounting", roles=["receptionist"], **job) == 15
+    assert growth("Accounting", {"status": "blocked", "confidence": "low"}, **job) == 6, \
+        "C5 fail: trade prior awarded on a site we could not read"
+    for status in ("down", "blocked", "unknown"):
+        got = qualify_lead({"trade": "Accounting", "phones": ["(951) 225-1131"], "own_domains": ["a.com"]},
+                           {"status": status, "confidence": "low", "website_score": -1})
+        assert got["score"] == 0 and got["tier"] == "Cold", f"C5 fail: {status} site scored {got['score']}"
 
 
 def _test_c1_retention_and_cache_safety():
@@ -4890,10 +4916,10 @@ def load_cache():
         sq = biz.get("site_quality") or {}
         if sq.get("automation_gaps"):
             sq["automation_gaps"] = [TOOL_GAPS.get(g, g) for g in sq["automation_gaps"]]
-        if biz.get("hiring_signals") or biz.get("review_signals"):
-            # score depends on source_kind — recompute on next qualify
-            if isinstance(biz.get("lead_score"), dict):
-                biz["lead_score"] = qualify_lead(biz, biz.get("site_quality"))
+        # Scores follow the current rules and stamps, not the ones in force when
+        # the site was last read.
+        if biz.get("site_quality") and not biz.get("directory_record") and not biz.get("_retired"):
+            biz["lead_score"] = qualify_lead(biz, biz["site_quality"])
     # SGW-941: eligibility gate — after identity re-key + phone purge so
     # the gate sees resolved names and clean contact paths. Government,
     # locator/job subdomains, national-enterprise branches, and
