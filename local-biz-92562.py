@@ -7,6 +7,7 @@ for automation gaps, scores buying readiness (0-100), delivers HTML report.
 Ponytail v9: dead code removed, ~1399 lines.
 """
 import argparse
+import filecmp
 import json
 import os
 import re
@@ -34,6 +35,46 @@ REPORT_DIR = Path(os.path.expanduser("~/.hermes/scripts/reports"))
 # process MEDIA: tags. Keep this one target — the README previously claimed a
 # different chat (-5131689526) which was stale.
 REPORT_TARGET = "telegram:-1003876796934:187"
+
+# ── RETENTION + RUN SAFETY (QC 2026-12-21, C1) ──────────────────────────
+# The old rule deleted anything not seen for 7 days (30 for Warm), including
+# records the website loop had never reached. Retention now only prunes records
+# we actually read AND judged Cold:
+#   never website-checked        -> kept until it is checked
+#   checked but never readable   -> RETENTION_UNREADABLE_DAYS since last_seen
+#   Warm/Hot                     -> kept while Warm/Hot, then for
+#                                   RETENTION_WARM_DAYS after it last was
+#   Cold and read                -> RETENTION_COLD_DAYS since last_seen
+RETENTION_COLD_DAYS = 7
+RETENTION_WARM_DAYS = 180
+RETENTION_UNREADABLE_DAYS = 180
+CHECKPOINT_EVERY = 5             # website/signal checks between cache saves
+# Hermes kills the cron job at 420 s. Stop starting new work at 360 s so the
+# save, the report and the Telegram send (30 s max) fit inside the cap.
+DEFAULT_DEADLINE_SECONDS = 360.0
+DEADLINE_ENV = "LEAD_SCRAPER_DEADLINE_SECONDS"
+_DEADLINE = None                 # time.monotonic() value; None = no deadline
+
+
+def _default_deadline_seconds():
+    try:
+        return float(os.environ[DEADLINE_ENV])
+    except (KeyError, ValueError):
+        return DEFAULT_DEADLINE_SECONDS
+
+
+def _time_left():
+    return float("inf") if _DEADLINE is None else _DEADLINE - time.monotonic()
+
+
+def _out_of_time():
+    return _time_left() <= 0
+
+
+def _nap(seconds):
+    """Polite delay that never sleeps past the soft deadline."""
+    time.sleep(max(0.0, min(seconds, _time_left())))
+
 
 # ── NOT REAL BUSINESSES ──
 AGGREGATOR_DOMAINS = {
@@ -1161,7 +1202,7 @@ NAME_SUFFIXES = [
 SIGNAL_RECHECK_DAYS = 14       # freshness window — re-run checks older than this
 SIGNAL_SWEEP_LIMIT = 12        # eligible prospects processed per run
 SIGNAL_COVERAGE_TARGET = 90    # % of eligible prospects to reach (report only)
-SIGNAL_COVERAGE_REPORT = "~/.hermes/scripts/reports/coverage-report.json"
+SIGNAL_COVERAGE_REPORT = "coverage-report.json"   # in REPORT_DIR; written by crawl runs only
 
 # ── SCORING MODEL ──────────────────────────────────────────────────────
 # Edit the ICP philosophy here — see PRD.md §2.
@@ -1302,7 +1343,9 @@ def run_collector(name, fn, *args, **kwargs):
     if not collector_enabled(name):
         log(f"collector disabled: {name}")
         return None
-    timeout_s = COLLECTORS.get(name, {}).get("timeout_s", 120)
+    # A collector may not outlive the run's soft deadline: one dead website can
+    # otherwise burn its full 120 s and push the job past the cron cap.
+    timeout_s = max(0.0, min(COLLECTORS.get(name, {}).get("timeout_s", 120), _time_left()))
     result = {}
     worker_done = threading.Event()
 
@@ -1317,7 +1360,7 @@ def run_collector(name, fn, *args, **kwargs):
     t = threading.Thread(target=_worker, name=f"collector-{name}", daemon=True)
     t.start()
     if not worker_done.wait(timeout_s):
-        log(f"collector timed out after {timeout_s}s: {name}")
+        log(f"collector timed out after {timeout_s:.0f}s: {name}")
         return None
     if "error" in result:
         log(f"collector failed ({name}): {result['error']}")
@@ -3583,7 +3626,7 @@ def _test_qualify_lead():
     _prios = [(c[2], c[0]) for c in _cands2]
     assert _prios == [("never", 0), ("partial", 1), ("stale", 2)], f"939 fail: sweep tiers ({_prios})"
     # coverage math
-    _cov = generate_coverage_report(_sweep_cache, out_path="/tmp/sgw939-cov-test.json")
+    _cov = generate_coverage_report(_sweep_cache)
     assert _cov["eligible"] == 4, f"939 fail: eligible count {_cov['eligible']}"
     assert _cov["fresh_both"] == 1, f"939 fail: fresh_both {_cov['fresh_both']}"
     assert _cov["fresh_both_percent"] == 25, f"939 fail: pct {_cov['fresh_both_percent']}"
@@ -3603,7 +3646,7 @@ def _test_qualify_lead():
         "site_quality": {"status": "up", "confidence": "high", "website_score": 3},
         "lead_score": {"score": 50, "tier": "Warm"},
         "eligibility_state": "rejected", "eligibility_reason": "government/public entity"}
-    _cov2 = generate_coverage_report(_sweep_cache, out_path="/tmp/sgw939-cov-test2.json")
+    _cov2 = generate_coverage_report(_sweep_cache)
     assert _cov2["eligible"] == 4, f"939/QC fail: rejected in denominator ({_cov2['eligible']})"
     _cands3 = signal_sweep_candidates(_sweep_cache)
     assert "rejected1" not in [c[2] for c in _cands3], "939/QC fail: rejected record swept"
@@ -4056,131 +4099,337 @@ def _test_qualify_lead():
     assert json.dumps(_big, sort_keys=True) == _big_snapshot, \
         "926 fail: generate_weekly_brief mutated the cache"
 
+    _test_qc_fixes()
     print("qualify_lead self-check: all assertions passed")
 
 
-def load_cache():
-    """T8: Tier-aware TTL — Hot/Warm kept 30 days, Cold/Unverified 7 days.
-    Also prunes signals and fb_groups older than 14 days."""
-    if CACHE_FILE.exists():
-        try:
-            with open(CACHE_FILE, encoding="utf-8") as f:
-                cache = json.load(f)
-            now_iso = datetime.now(timezone.utc)
-            cutoff_hot  = (now_iso - timedelta(days=30)).isoformat()
-            cutoff_cold = (now_iso - timedelta(days=7)).isoformat()
-            cutoff_sig  = (now_iso - timedelta(days=14)).isoformat()
+def _scratch_files():
+    """Context manager: point every file this script writes at a temp dir."""
+    import contextlib
+    import tempfile
 
-            def _keep(v):
-                tier = v.get("lead_score", {}).get("tier", "Cold")
-                cutoff = cutoff_hot if tier in ("Hot", "Warm") else cutoff_cold
-                return v.get("last_seen", "") > cutoff
+    @contextlib.contextmanager
+    def _cm():
+        saved = {k: globals()[k] for k in ("CACHE_FILE", "REPORT_DIR", "_DEADLINE")}
+        with tempfile.TemporaryDirectory() as td:
+            globals().update(CACHE_FILE=Path(td) / "cache.json",
+                             REPORT_DIR=Path(td) / "reports", _DEADLINE=None)
+            try:
+                yield Path(td)
+            finally:
+                globals().update(saved)
+    return _cm()
 
-            # SGW-942: NEVER let a data-quality pass destroy a lead. If a
-            # record was demoted to Cold by our own repair logic rather than
-            # by new evidence, keep it — the 7-day Cold cutoff would otherwise
-            # delete it (this is exactly how Superior Virtual Bookkeeping was
-            # lost: a phone-purge dropped its score, flipped it Cold, and the
-            # sweep then removed it). Any record carrying a repair marker is
-            # exempt from retention pruning.
-            _REPAIR_MARKERS = ("phones_superseded", "phones_dropped_shared",
-                               "contact_reverified_at", "restored_from",
-                               "_retired", "merged_from", "directory_record")
-            def _protected(v):
-                return any(k in v for k in _REPAIR_MARKERS)
 
-            cache["businesses"] = {
-                k: v for k, v in cache.get("businesses", {}).items()
-                if _keep(v) or _protected(v)
-            }
-            # SGW-864: sweep — any cached record that is now identifiable as a
-            # directory/SEO listing gets demoted to Cold + zeroed signals so it
-            # stops polluting the top of the report until re-crawled properly.
-            for biz in cache["businesses"].values():
-                url = biz.get("url", "") or (biz.get("own_domains") or [""])[0]
-                if (_is_directory_record(url, biz.get("name", ""))
-                        or _mentions_out_of_area(biz.get("name", "") + " " + url)):
-                    biz["directory_record"] = True
-                    for k in ("hiring_signals", "review_signals", "hiring_role_match", "review_negative"):
-                        biz.pop(k, None)
-                    sq = biz.get("site_quality")
-                    if sq:
-                        sq["status"] = "unknown"
-                        sq["confidence"] = "low"
-                    biz["lead_score"] = {"score": 0, "tier": "Cold",
-                                         "breakdown": {}, "reasons": ["directory/SEO listing — not a real business"]}
-                    continue
-                # SGW-864 round 2: generic SEO names on real own-sites get the
-                # domain brand instead of junk ("Contact Us" → "Khan Attorneys").
-                if _is_generic_name(biz.get("name", "")) and biz.get("own_domains"):
-                    brand = _domain_brand_name(biz["own_domains"][0])
-                    if brand:
-                        biz["name"] = brand
-            # SGW-938 B1: purge cached phone evidence that fails the canonical
-            # NANP validator — contaminated tel:/JSON-LD values ingested before
-            # the validator fix must not keep inflating contactability.
-            # Also scrub the same garbage from site_quality.phones (the other
-            # place phones are stored).
-            for biz in cache["businesses"].values():
-                cleaned = [p for p in (biz.get("phones") or []) if _normalize_phone(p)]
-                if len(cleaned) != len(biz.get("phones") or []):
-                    biz["phones"] = cleaned
-                sq = biz.get("site_quality")
-                if sq and sq.get("phones"):
-                    cleaned_sq = [p for p in sq["phones"] if _normalize_phone(p)]
-                    if len(cleaned_sq) != len(sq["phones"]):
-                        sq["phones"] = cleaned_sq
-            # SGW-942 B1b (revised 2026-09-11): the first cut of this rule was
-            # WRONG — it deleted any number appearing on >1 record, which
-            # stripped genuinely-published numbers (Superior Virtual's real
-            # (951) 440-3498 was published in its own site footer and on a
-            # JSON-LD telephone field). A shared number means two records may
-            # be the SAME business; it does not mean the number is fake.
-            # Correct handling: when records share a number, MERGE the
-            # duplicates into the richest record and retire the others.
-            # Never delete the number itself.
-            merged = merge_duplicate_records(cache)
-            if merged:
-                log(f"duplicate records merged: {merged}")
-            # SGW-942 B2: re-stamp hiring/review signal provenance. Cached
-            # signals written before the classifier fix carry own_site for
-            # aggregator hosts; re-classify so scoring stops crediting them.
-            for biz in cache["businesses"].values():
-                ods = biz.get("own_domains") or []
-                for key in ("hiring_signals", "review_signals"):
-                    for sig in (biz.get(key) or []):
-                        if not isinstance(sig, dict):
-                            continue
-                        sig["source_kind"] = _evidence_source_kind(sig.get("url", ""), ods)
-                if biz.get("hiring_signals") or biz.get("review_signals"):
-                    # score depends on source_kind — recompute on next qualify
-                    if isinstance(biz.get("lead_score"), dict):
-                        biz["lead_score"] = qualify_lead(biz, biz.get("site_quality"))
-            # SGW-941: eligibility gate — after identity re-key + phone purge so
-            # the gate sees resolved names and clean contact paths. Government,
-            # locator/job subdomains, national-enterprise branches, and
-            # directory/SEO listings are rejected (Cold, zeroed score, evidence
-            # preserved); unverifiable records route to research (Cold). The
-            # gate re-runs on every load so newly-ingested junk is caught even
-            # if it slipped the crawl-time check.
-            _elig_counts = apply_eligibility_sweep(cache)
-            log(f"eligibility sweep: {_elig_counts}")
-            # Prune stale signals/fb_groups (no date field → keep to be safe)
-            cache["signals"] = [s for s in cache.get("signals", []) if s.get("date", "z") > cutoff_sig]
-            cache["fb_groups"] = [g for g in cache.get("fb_groups", []) if g.get("date", "z") > cutoff_sig]
-            return cache
-        except (json.JSONDecodeError, KeyError):
+def _test_qc_fixes():
+    """Regression fixtures for the 2026-12-21 QC audit. Offline: no network, no
+    live files. One function per change so a failure names what broke."""
+    _test_c1_retention_and_cache_safety()
+
+
+def _test_c1_retention_and_cache_safety():
+    import unittest.mock as mock
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(days=60)).isoformat()
+    ancient = (now - timedelta(days=400)).isoformat()
+    up = {"status": "up", "confidence": "high", "website_score": 5, "automation_gaps": [],
+          "phones": [], "emails": []}
+
+    def rec(host, name, **kw):
+        return {"name": name, "trade": "Painting", "phones": ["(951) 225-1131"],
+                "own_domains": [host], "dir_domains": [], "has_own_site": True, "snippet": "",
+                "url": host, "first_seen": old, "last_seen": old, "site_quality": None, **kw}
+
+    def cache_of(**bizs):
+        return {"businesses": bizs, "signals": [], "fb_groups": [], "last_group": 2,
+                "runs": 1, "last_run": old}
+
+    with _scratch_files() as td:
+        # retention: unread, unreadable and Warm survive; read-and-Cold is pruned
+        warm = rec("keenan-law.com", "Keenan Law", trade="Accounting", phones=["(951) 225-1131", "(951) 225-1132"],
+                   site_quality=dict(up, website_score=3), lead_score={"score": 45, "tier": "Warm"})
+        CACHE_FILE.write_text(json.dumps(cache_of(
+            unread=rec("unread.com", "Unread Painting Co", last_seen=ancient),
+            blocked=rec("blocked.com", "Blocked Painting Co",
+                        site_quality={"status": "blocked", "confidence": "low", "website_score": -1}),
+            warm=warm,
+            was_warm=rec("waswarm.com", "Waswarm Painting Co", site_quality=dict(up),
+                         last_warm_at=old, lead_score={"score": 5, "tier": "Cold"}),
+            cold=rec("coldread.com", "Coldread Painting Co", site_quality=dict(up),
+                     lead_score={"score": 5, "tier": "Cold"}),
+            dead=rec("dead.com", "Dead Painting Co", last_seen=ancient,
+                     site_quality={"status": "unknown", "confidence": "low", "website_score": -1}))))
+        kept = set(load_cache()["businesses"])
+        assert kept == {"unread", "blocked", "warm", "was_warm"}, f"C1 fail: retention kept {kept}"
+
+        # a truncated file aborts, is preserved, and is never overwritten
+        for broken in (json.dumps(cache_of(a=rec("a.com", "Aco Painting")))[:80], "", "[]"):
+            CACHE_FILE.write_text(broken)
+            try:
+                load_cache()
+                raise AssertionError("C1 fail: unreadable cache did not abort")
+            except SystemExit as ex:
+                assert ex.code not in (0, None), "C1 fail: unreadable cache exited 0"
+            assert CACHE_FILE.read_text() == broken, "C1 fail: unreadable cache was modified"
+            assert any(p.read_text() == broken for p in REPORT_DIR.glob("cache-corrupt-*")), \
+                "C1 fail: unreadable cache was not preserved"
+
+        # a failed save leaves the previous file whole and no temp litter
+        save_cache(cache_of(a=rec("a.com", "Aco Painting")))
+        good = CACHE_FILE.read_text()
+        with mock.patch.object(os, "replace", side_effect=OSError("disk")):
+            try:
+                save_cache(cache_of())
+            except OSError:
+                pass
+        assert CACHE_FILE.read_text() == good, "C1 fail: failed save damaged the cache"
+        assert not list(td.glob(".*tmp*")), "C1 fail: temp file left behind"
+
+        # a repeat sighting refreshes last_seen, even under a junk page title
+        for url, title in (("https://www.acmepaintingco.com/", "Acme Painting Co"),
+                           ("https://acmepaintingco.com/contact", "Contact Us")):
+            c = cache_of(acme=rec("acmepaintingco.com", "Acme Painting Co"))
+            ingest_search_result(c, {"url": url, "title": title}, "Painting", now, _sighting_index(c))
+            assert c["businesses"]["acme"]["last_seen"] == now.isoformat(), \
+                f"C1 fail: sighting did not refresh last_seen ({url})"
+            assert len(c["businesses"]) == 1, "C1 fail: sighting created a duplicate"
+
+        # main(): the rotation and the finds are on disk before the website loop,
+        # and the soft deadline ends the run cleanly instead of being killed.
+        class _Killed(BaseException):
             pass
-    return {"businesses": {}, "signals": [], "fb_groups": [], "last_group": -1, "runs": 0, "last_run": None}
+
+        def _run(check, *argv):
+            hit = [{"url": "https://freshfindpainting.com/", "title": "Freshfind Painting",
+                    "content": "(951) 225-1131"}]
+            with mock.patch.object(sys, "argv", ["x", "--group", "3", "--delay", "0", *argv]), \
+                    mock.patch.object(time, "sleep"), \
+                    mock.patch.dict(globals(), {"searx_search": lambda *a, **k: hit,
+                                                "check_website": check,
+                                                "run_collector": lambda n, f, *a, **k: f(*a, **k)}):
+                try:
+                    main()
+                except SystemExit as ex:
+                    return ex.code
+                except _Killed:
+                    return "killed"
+
+        def _kill(*a):
+            raise _Killed
+        save_cache(cache_of())
+        assert _run(_kill) == "killed"
+        disk = json.loads(CACHE_FILE.read_text())
+        assert disk["last_group"] == 3 and disk["businesses"], \
+            "C1 fail: discovery/rotation not saved before the website loop"
+
+        save_cache(cache_of(**{f"b{n}": rec(f"site{n}.com", f"Site{n} Painting Co") for n in range(9)}))
+        reads = []
+
+        def _slow(domain, trade=""):
+            reads.append(domain)
+            if len(reads) == 2:
+                globals()["_DEADLINE"] = time.monotonic() - 1
+            return dict(up)
+        assert _run(_slow) == 0, "C1 fail: deadline run did not exit 0"
+        assert len(reads) == 2, f"C1 fail: {len(reads)} sites read past the deadline"
+        disk = json.loads(CACHE_FILE.read_text())
+        assert sum(bool(b["site_quality"]) for b in disk["businesses"].values()) == 2 \
+            and disk["runs"] == 2, "C1 fail: deadline run did not save its work"
+
+
+def _retain(biz, now):
+    """C1: should this record survive the retention pass? See RETENTION_*."""
+    # SGW-942: NEVER let a data-quality pass destroy a lead. A record demoted to
+    # Cold by our own repair logic rather than by new evidence is exempt (this is
+    # how Superior Virtual Bookkeeping was lost: a phone purge dropped its score,
+    # flipped it Cold, and the sweep then removed it).
+    if any(k in biz for k in ("phones_superseded", "phones_dropped_shared",
+                              "contact_reverified_at", "restored_from",
+                              "_retired", "merged_from", "directory_record")):
+        return True
+
+    def within(stamp, days):
+        return (stamp or "") > (now - timedelta(days=days)).isoformat()
+
+    sq = biz.get("site_quality")
+    if biz.get("eligibility_state") != "rejected":
+        if not sq:
+            return True                  # never read — nothing to judge it on
+        if sq.get("status") != "up" and sq.get("website_score", -1) in (None, -1) \
+                and within(biz.get("last_seen"), RETENTION_UNREADABLE_DAYS):
+            return True                  # UNKNOWN is not Cold (AGENTS.md §1b)
+    ls = biz.get("lead_score")
+    if isinstance(ls, dict) and ls.get("tier") in ("Hot", "Warm"):
+        return True
+    return within(biz.get("last_warm_at"), RETENTION_WARM_DAYS) \
+        or within(biz.get("last_seen"), RETENTION_COLD_DAYS)
+
+
+def _stamp_warm(cache, now):
+    """Remember when a record was last Warm/Hot, so a lead demoted by a scoring
+    or evidence fix gets RETENTION_WARM_DAYS rather than the 7-day Cold cutoff."""
+    for biz in cache["businesses"].values():
+        ls = biz.get("lead_score")
+        if isinstance(ls, dict) and ls.get("tier") in ("Hot", "Warm"):
+            biz["last_warm_at"] = now.isoformat()
+
+
+def _abort_on_unreadable_cache(err):
+    """C1: a cache that exists but does not parse must never become an empty
+    cache — the next save would overwrite every lead. Keep a copy, then exit
+    non-zero so nothing later in the run can write."""
+    kept = ""
+    try:
+        REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        # three runs a day hit the same broken file; keep one copy of it, not many
+        same = [p for p in REPORT_DIR.glob("cache-corrupt-*.json")
+                if filecmp.cmp(p, CACHE_FILE, shallow=False)]
+        copy = same[0] if same else REPORT_DIR / (
+            f"cache-corrupt-{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.json")
+        if not same:
+            shutil.copy2(CACHE_FILE, copy)
+        kept = f" A copy is at {copy}."
+    except OSError as e:
+        kept = f" Could not copy it ({e})."
+    log(f"FATAL: cache {CACHE_FILE} is unreadable ({err}).{kept} Nothing was "
+        f"written. Restore the newest good {REPORT_DIR}/cache-backup-*.json.")
+    raise SystemExit(2)
+
+
+def load_cache():
+    """Load the cache, re-apply the identity/eligibility sweeps, then prune.
+
+    Pruning runs LAST, on the refreshed tier, so a record held at Cold by a
+    since-fixed scoring bug is re-scored before it can be deleted. A missing file
+    is a first run; an unreadable one aborts (see _abort_on_unreadable_cache)."""
+    if not CACHE_FILE.exists():
+        return {"businesses": {}, "signals": [], "fb_groups": [], "last_group": -1, "runs": 0, "last_run": None}
+    try:
+        with open(CACHE_FILE, encoding="utf-8") as f:
+            cache = json.load(f)
+        if not isinstance(cache, dict) or not isinstance(cache.get("businesses"), dict):
+            raise ValueError("no 'businesses' object")
+    except (ValueError, OSError) as e:   # JSONDecodeError and UnicodeDecodeError are ValueErrors
+        _abort_on_unreadable_cache(e)
+    now = datetime.now(timezone.utc)
+    cutoff_sig = (now - timedelta(days=14)).isoformat()
+    _stamp_warm(cache, now)
+    # SGW-864: sweep — any cached record that is now identifiable as a
+    # directory/SEO listing gets demoted to Cold + zeroed signals so it
+    # stops polluting the top of the report until re-crawled properly.
+    for biz in cache["businesses"].values():
+        url = biz.get("url", "") or (biz.get("own_domains") or [""])[0]
+        if (_is_directory_record(url, biz.get("name", ""))
+                or _mentions_out_of_area(biz.get("name", "") + " " + url)):
+            biz["directory_record"] = True
+            for k in ("hiring_signals", "review_signals", "hiring_role_match", "review_negative"):
+                biz.pop(k, None)
+            sq = biz.get("site_quality")
+            if sq:
+                sq["status"] = "unknown"
+                sq["confidence"] = "low"
+            biz["lead_score"] = {"score": 0, "tier": "Cold",
+                                 "breakdown": {}, "reasons": ["directory/SEO listing — not a real business"]}
+            continue
+        # SGW-864 round 2: generic SEO names on real own-sites get the
+        # domain brand instead of junk ("Contact Us" → "Khan Attorneys").
+        if _is_generic_name(biz.get("name", "")) and biz.get("own_domains"):
+            brand = _domain_brand_name(biz["own_domains"][0])
+            if brand:
+                biz["name"] = brand
+    # SGW-938 B1: purge cached phone evidence that fails the canonical
+    # NANP validator — contaminated tel:/JSON-LD values ingested before
+    # the validator fix must not keep inflating contactability.
+    # Also scrub the same garbage from site_quality.phones (the other
+    # place phones are stored).
+    for biz in cache["businesses"].values():
+        cleaned = [p for p in (biz.get("phones") or []) if _normalize_phone(p)]
+        if len(cleaned) != len(biz.get("phones") or []):
+            biz["phones"] = cleaned
+        sq = biz.get("site_quality")
+        if sq and sq.get("phones"):
+            cleaned_sq = [p for p in sq["phones"] if _normalize_phone(p)]
+            if len(cleaned_sq) != len(sq["phones"]):
+                sq["phones"] = cleaned_sq
+    # SGW-942 B1b (revised 2026-09-11): the first cut of this rule was
+    # WRONG — it deleted any number appearing on >1 record, which
+    # stripped genuinely-published numbers (Superior Virtual's real
+    # (951) 440-3498 was published in its own site footer and on a
+    # JSON-LD telephone field). A shared number means two records may
+    # be the SAME business; it does not mean the number is fake.
+    # Correct handling: when records share a number, MERGE the
+    # duplicates into the richest record and retire the others.
+    # Never delete the number itself.
+    merged = merge_duplicate_records(cache)
+    if merged:
+        log(f"duplicate records merged: {merged}")
+    # SGW-942 B2: re-stamp hiring/review signal provenance. Cached
+    # signals written before the classifier fix carry own_site for
+    # aggregator hosts; re-classify so scoring stops crediting them.
+    for biz in cache["businesses"].values():
+        ods = biz.get("own_domains") or []
+        for key in ("hiring_signals", "review_signals"):
+            for sig in (biz.get(key) or []):
+                if not isinstance(sig, dict):
+                    continue
+                sig["source_kind"] = _evidence_source_kind(sig.get("url", ""), ods)
+        if biz.get("hiring_signals") or biz.get("review_signals"):
+            # score depends on source_kind — recompute on next qualify
+            if isinstance(biz.get("lead_score"), dict):
+                biz["lead_score"] = qualify_lead(biz, biz.get("site_quality"))
+    # SGW-941: eligibility gate — after identity re-key + phone purge so
+    # the gate sees resolved names and clean contact paths. Government,
+    # locator/job subdomains, national-enterprise branches, and
+    # directory/SEO listings are rejected (Cold, zeroed score, evidence
+    # preserved); unverifiable records route to research (Cold). The
+    # gate re-runs on every load so newly-ingested junk is caught even
+    # if it slipped the crawl-time check.
+    _elig_counts = apply_eligibility_sweep(cache)
+    log(f"eligibility sweep: {_elig_counts}")
+    _stamp_warm(cache, now)
+    before = len(cache["businesses"])
+    cache["businesses"] = {k: v for k, v in cache["businesses"].items() if _retain(v, now)}
+    if len(cache["businesses"]) != before:
+        log(f"retention: {before - len(cache['businesses'])} read-and-Cold records pruned")
+    # Prune stale signals/fb_groups (no date field → keep to be safe)
+    cache["signals"] = [s for s in cache.get("signals", []) if s.get("date", "z") > cutoff_sig]
+    cache["fb_groups"] = [g for g in cache.get("fb_groups", []) if g.get("date", "z") > cutoff_sig]
+    return cache
+
+
+def _atomic_write_json(path, obj):
+    """Write via a temp file in the same directory + fsync + os.replace, so a
+    kill at any point leaves either the old file or the new one, never half."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A collector thread that outlived its timeout may still touch the cache and
+    # make the encoder raise "changed size during iteration"; that is transient.
+    for attempt in range(3):
+        try:
+            data = json.dumps(obj, indent=2)
+            break
+        except RuntimeError:
+            if attempt == 2:
+                raise
+            time.sleep(0.2)
+    path = path.resolve()                # keep a symlinked cache a symlink
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def save_cache(cache):
-    """Save the business cache to disk."""
-    CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    # SGW-938 B3: explicit UTF-8 — matches backup_cache(); non-UTF-8 locale
-    # defaults would otherwise throw on non-ASCII cache content.
-    with open(CACHE_FILE, "w", encoding="utf-8") as f:
-        json.dump(cache, f, indent=2)
+    """Save the business cache to disk (atomic — see _atomic_write_json)."""
+    _atomic_write_json(CACHE_FILE, cache)
 
 
 def backup_cache(cache):
@@ -4188,8 +4437,7 @@ def backup_cache(cache):
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M")
     backup = REPORT_DIR / f"cache-backup-{ts}.json"
-    with open(backup, "w", encoding="utf-8") as f:
-        json.dump(cache, f, indent=2)
+    _atomic_write_json(backup, cache)
     # Keep only the last 10 backups
     backups = sorted(REPORT_DIR.glob("cache-backup-*.json"))
     for old in backups[:-10]:
@@ -4904,9 +5152,14 @@ def send_report(cache, zip_code, now, prev_run=None):
     if hermes:
         # SGW-938 B4: single REPORT_TARGET; check the subprocess return code
         # instead of printing "sent" regardless. A failing send is a real error.
-        res = subprocess.run([hermes, "send", "-t", REPORT_TARGET,
-            f"Lead Scout Report — {now.strftime('%b %d, %H:%M')} PT\nMEDIA:{report_path}"],
-            timeout=30, capture_output=True, text=True)
+        try:
+            res = subprocess.run([hermes, "send", "-t", REPORT_TARGET,
+                f"Lead Scout Report — {now.strftime('%b %d, %H:%M')} PT\nMEDIA:{report_path}"],
+                timeout=30, capture_output=True, text=True)
+        except subprocess.TimeoutExpired:
+            log("WARNING: hermes send timed out after 30s")
+            print(f"HTML report written (delivery timed out): {report_path}")
+            return
         if res.returncode != 0:
             log(f"WARNING: hermes send failed (rc={res.returncode}): {res.stderr.strip()[:200]}")
             print(f"HTML report written (delivery failed): {report_path}")
@@ -5590,9 +5843,9 @@ def reverify_cached_contact_paths(cache, limit=20):
 def generate_coverage_report(cache, out_path=None):
     """SGW-939: deterministic coverage report — what percentage of eligible
     prospects has fresh hiring/review evidence, and what's still missing.
-    Written to SIGNAL_COVERAGE_REPORT (or out_path when a run happens before
-    the crawl/save completes). Pure cache read; no network. Returns the dict."""
-    report_path = Path(os.path.expanduser(out_path or SIGNAL_COVERAGE_REPORT))
+    Pure cache read; no network. Returns the dict. Writes ONLY when out_path is
+    given: this used to default to the live report, so every offline check that
+    computed coverage silently replaced the production file."""
     bizs = cache.get("businesses", {})
     total = len(bizs)
     eligible = 0
@@ -5644,14 +5897,159 @@ def generate_coverage_report(cache, out_path=None):
         "warm_eligible": warm_eligible,
         "warm_fresh": warm_fresh,
     }
-    try:
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(report_path, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
-    except OSError as e:
-        log(f"coverage report write failed: {e}")
+    if out_path:
+        try:
+            _atomic_write_json(Path(os.path.expanduser(str(out_path))), report)
+        except OSError as e:
+            log(f"coverage report write failed: {e}")
     log(f"coverage: {fresh_both}/{eligible} eligible ({pct_both}%) fresh on both — target {SIGNAL_COVERAGE_TARGET}%")
     return report
+
+
+def _sighting_index(cache):
+    """Lookup of already-known URLs and own domains -> cache key."""
+    index = {"url": {}, "domain": {}}
+    for key, biz in cache.get("businesses", {}).items():
+        # a merged-away duplicate points at the record that absorbed it
+        target = (biz.get("_retired") or {}).get("merged_into") or key
+        if target not in cache["businesses"]:
+            target = key
+        if biz.get("url"):
+            index["url"].setdefault(biz["url"], target)
+        for d in biz.get("own_domains") or []:
+            index["domain"].setdefault(d, target)
+    return index
+
+
+def ingest_search_result(cache, r, trade, now, index):
+    """Turn one discovery result into a new or updated cache record.
+
+    C1: a repeat sighting refreshes `last_seen` BEFORE any name/title filter
+    runs. The old loop skipped every known URL outright, so a business that kept
+    showing up in search still aged out of the cache as if it had vanished."""
+    url = r.get("url", "")
+    title = r.get("title", "")
+    snippet = r.get("content", "")
+    if is_aggregator(title, url):
+        return
+    urlkey = re.sub(r'https?://(www\.)?', '', url.lower()).rstrip('/')
+    domain = urlkey.split('/')[0]
+    # SGW-938 B2: boundary match, not substring — 'prfamilylawyers.com'
+    # must be treated as its own domain, not an aggregator echo.
+    is_own_site = not _is_aggregator_domain(domain)
+    known = index["url"].get(urlkey) or (index["domain"].get(domain) if is_own_site else None)
+    if known in cache["businesses"]:
+        cache["businesses"][known]["last_seen"] = now.isoformat()
+    if urlkey in index["url"]:
+        return
+    name = clean_name(title)
+    if len(name) < 3:
+        return
+    # SGW-864: directory/SEO records never enter the cache as businesses
+    if _is_directory_record(url, name):
+        return
+    # SGW-864/865: out-of-geography records (e.g. a Campbell CA firm
+    # surfacing in a Murrieta query) never enter the cache either
+    if _mentions_out_of_area(name + " " + url):
+        return
+    # SGW-864 round 2: generic SEO titles on real own-site pages
+    # ("Contact Us", "Temecula CPA, CPA") get re-keyed to the domain
+    # brand — real firms keep their identity, junk names get fixed.
+    if _is_generic_name(name):
+        brand = _domain_brand_name(domain)
+        if brand:
+            name = brand
+    phones = extract_phones(title + " " + snippet)
+
+    # SGW-941: eligibility gate at ingest — rejected entities
+    # (government, locator/job subdomains, national enterprise
+    # branches, directory/SEO listings) NEVER enter the cache.
+    # Research/eligible records are stored with their state; the
+    # load-time sweep re-assesses after the website check merges
+    # phones, promoting eligible records on the next run.
+    _elig_state, _elig_reason = assess_eligibility(
+        url, name, trade, phones, [domain] if is_own_site else [])
+    if _elig_state == "rejected":
+        log(f"  eligibility rejected at ingest ({_elig_reason}): {name}")
+        return
+
+    # Fix 2: dedup by domain — find existing entry with same domain
+    # T11: no-domain businesses get a hash suffix so distinct firms with similar names don't collide
+    norm = known or (re.sub(r'[^a-z0-9]', '', name.lower())[:20]
+                     + ("" if is_own_site else f"-{abs(hash(name)) % 1000}"))
+    index["url"][urlkey] = norm
+    if is_own_site:
+        index["domain"].setdefault(domain, norm)
+
+    if norm in cache["businesses"]:
+        b = cache["businesses"][norm]
+        b["last_seen"] = now.isoformat()
+        if is_own_site and domain not in b.get("own_domains", []):
+            b["own_domains"].append(domain)
+            b["has_own_site"] = True
+        if not is_own_site and domain not in b.get("dir_domains", []):
+            b["dir_domains"].append(domain)
+        for p in phones:
+            if p not in b.get("phones", []):
+                b["phones"].append(p)
+        if snippet and len(snippet) > len(b.get("snippet", "")):
+            b["snippet"] = snippet[:200]
+    else:
+        cache["businesses"][norm] = {
+            "name": name, "trade": trade, "phones": phones,
+            "snippet": snippet[:200], "has_own_site": is_own_site,
+            "own_domains": [domain] if is_own_site else [],
+            "dir_domains": [] if is_own_site else [domain],
+            "first_seen": now.isoformat(), "last_seen": now.isoformat(),
+            "url": urlkey, "site_quality": None,
+            "eligibility_state": _elig_state, "eligibility_reason": _elig_reason,
+        }
+
+
+def apply_site_read(biz, sq):
+    """Store one check_website() result on a record: contact paths, score and
+    eligibility. Shared by the crawl loop and --backfill-sites."""
+    biz["site_quality"] = sq
+    # Merge phones found on the website into the business entry
+    # SGW-942 B1b: a successful own-site read is AUTHORITATIVE. The old
+    # code only ever appended, so a number extracted from search-result
+    # snippets (or from framework identifiers) stayed on the record
+    # forever even after the real site was read. When the site read is
+    # high-confidence, own-site numbers replace the list; the superseded
+    # values are preserved as evidence, not silently dropped.
+    if sq.get("status") == "up" and sq.get("confidence") == "high" and sq.get("phones"):
+        _prior = list(biz.get("phones") or [])
+        _own = list(sq["phones"])
+        if _prior and sorted(_prior) != sorted(_own):
+            biz["phones_superseded"] = _prior
+        biz["phones"] = _own
+    elif sq.get("phones"):
+        for p in sq["phones"]:
+            if p not in biz.get("phones", []):
+                biz.setdefault("phones", []).append(p)
+    # Phase 3: Merge emails found on the website into the business entry
+    if sq.get("emails"):
+        existing_emails = biz.get("emails", [])
+        for e in sq["emails"]:
+            if e not in existing_emails:
+                existing_emails.append(e)
+        biz["emails"] = existing_emails
+    # Compute lead qualification score
+    biz["lead_score"] = qualify_lead(biz, sq)
+    # SGW-941: re-assess eligibility now that the website check merged
+    # phones/emails — a research record without contact at ingest can
+    # become eligible once the site yields a contact path. The score is
+    # recomputed only when the record is eligible; otherwise the next
+    # load-time sweep routes it correctly.
+    if biz.get("eligibility_state") == "research":
+        _state, _reason = assess_eligibility(
+            biz.get("url", "") or (biz.get("own_domains") or [""])[0],
+            biz.get("name", ""), biz.get("trade", ""),
+            biz.get("phones", []), biz.get("own_domains", []))
+        biz["eligibility_state"] = _state
+        biz["eligibility_reason"] = _reason
+        if _state == "eligible":
+            biz["lead_score"] = qualify_lead(biz, sq)
 
 
 def main():
@@ -5670,9 +6068,11 @@ def main():
                         help="SGW-938 B6: run the scoring/identity self-test and exit "
                              "(no crawl, no network). Exit code 0 = all assertions pass.")
     parser.add_argument("--coverage", action="store_true",
-                        help="SGW-939: write the signal-coverage report from cache and exit "
-                             "(no crawl, no network). Shows what %% of eligible prospects "
-                             "have fresh hiring/review evidence.")
+                        help="SGW-939: print the signal-coverage report from cache and exit "
+                             "(no crawl, no network, no file unless --coverage-out). Shows what "
+                             "%% of eligible prospects have fresh hiring/review evidence.")
+    parser.add_argument("--coverage-out", metavar="PATH",
+                        help="With --coverage: also write the report JSON to PATH.")
     parser.add_argument("--disable-collector", action="append", default=[],
                         help="Disable a collector by name (crawl_search, website_check, "
                              "hiring_signals, review_signals, buying_signals). Repeatable. "
@@ -5700,7 +6100,14 @@ def main():
                              "site_quality was scored by the pre-fix phone "
                              "extractor, and re-derive their contact paths from "
                              "the live page. Bounded, network-using, idempotent.")
+    parser.add_argument("--deadline-seconds", type=float, default=_default_deadline_seconds(),
+                        help=f"Soft deadline for a crawl run (default {DEFAULT_DEADLINE_SECONDS:.0f}, "
+                             f"env {DEADLINE_ENV}; 0 disables). Past it no new work starts: "
+                             "the run saves, reports and exits 0 before the 420 s cron kill.")
     args = parser.parse_args()
+    global _DEADLINE
+    started = time.monotonic()
+    _DEADLINE = None
 
     # SGW-938 B6: self-check mode — the previously-dead _test_qualify_lead()
     # is now a supported entry point for the repo verification command.
@@ -5725,7 +6132,7 @@ def main():
     # SGW-939: coverage report from cache only — no crawl, no network.
     if args.coverage:
         cache = load_cache()
-        report = generate_coverage_report(cache)
+        report = generate_coverage_report(cache, out_path=args.coverage_out)
         print(f"Coverage report: {json.dumps(report, indent=2)}")
         sys.exit(0)
 
@@ -5779,6 +6186,9 @@ def main():
             send_report(cache, args.zip, now, prev_run=prev_run)
         sys.exit(0)
 
+    if args.deadline_seconds > 0:
+        _DEADLINE = started + args.deadline_seconds
+
     # ── PICK NEXT QUERY GROUP ──
     group_idx = args.group if args.group is not None else (cache.get("last_group", -1) + 1) % len(TRADE_GROUPS)
     group = TRADE_GROUPS[group_idx]
@@ -5786,7 +6196,7 @@ def main():
 
     # ── CRAWL: FIND BUSINESSES ──
     searx_ok = searx_empty = 0
-    seen_urls = set(b.get("url", "") for b in cache.get("businesses", {}).values())
+    index = _sighting_index(cache)
     checks_done = 0
 
     log("Crawling businesses...")
@@ -5794,97 +6204,26 @@ def main():
         if trade.startswith("_"):
             continue
         for q in queries:
+            if _out_of_time():
+                break
             results = run_collector("crawl_search", searx_search, q, limit=15, delay=args.delay)
             if not results:
                 searx_empty += 1
                 log(f"  Empty: {q}")
-                time.sleep(args.delay)
+                _nap(args.delay)
                 continue
             searx_ok += 1
             log(f"  Got {len(results)} results: {q}")
 
             for r in results:
-                url = r.get("url", "")
-                title = r.get("title", "")
-                snippet = r.get("content", "")
-                if is_aggregator(title, url):
-                    continue
-                name = clean_name(title)
-                if len(name) < 3:
-                    continue
-                # SGW-864: directory/SEO records never enter the cache as businesses
-                if _is_directory_record(url, name):
-                    continue
-                # SGW-864/865: out-of-geography records (e.g. a Campbell CA firm
-                # surfacing in a Murrieta query) never enter the cache either
-                if _mentions_out_of_area(name + " " + url):
-                    continue
-                # SGW-864 round 2: generic SEO titles on real own-site pages
-                # ("Contact Us", "Temecula CPA, CPA") get re-keyed to the domain
-                # brand — real firms keep their identity, junk names get fixed.
-                if _is_generic_name(name):
-                    domain0 = re.sub(r'https?://(www\.)?', '', url.lower()).split('/')[0]
-                    brand = _domain_brand_name(domain0)
-                    if brand:
-                        name = brand
-                urlkey = re.sub(r'https?://(www\.)?', '', url.lower()).rstrip('/')
-                if urlkey in seen_urls:
-                    continue
-                seen_urls.add(urlkey)
+                ingest_search_result(cache, r, trade, now, index)
+            _nap(args.delay)
 
-                phones = extract_phones(title + " " + snippet)
-                domain = re.sub(r'https?://(www\.)?', '', url.lower()).split('/')[0]
-                # SGW-938 B2: boundary match, not substring — 'prfamilylawyers.com'
-                # must be treated as its own domain, not an aggregator echo.
-                is_own_site = not _is_aggregator_domain(domain)
-
-                # SGW-941: eligibility gate at ingest — rejected entities
-                # (government, locator/job subdomains, national enterprise
-                # branches, directory/SEO listings) NEVER enter the cache.
-                # Research/eligible records are stored with their state; the
-                # load-time sweep re-assesses after the website check merges
-                # phones, promoting eligible records on the next run.
-                _elig_state, _elig_reason = assess_eligibility(
-                    url, name, trade, phones, [domain] if is_own_site else [])
-                if _elig_state == "rejected":
-                    log(f"  eligibility rejected at ingest ({_elig_reason}): {name}")
-                    continue
-
-                # Fix 2: dedup by domain — find existing entry with same domain
-                existing_norm = None
-                if is_own_site:
-                    for en, eb in cache["businesses"].items():
-                        if domain in eb.get("own_domains", []):
-                            existing_norm = en
-                            break
-                # T11: no-domain businesses get a hash suffix so distinct firms with similar names don't collide
-                norm = existing_norm or (re.sub(r'[^a-z0-9]', '', name.lower())[:20]
-                                         + ("" if is_own_site else f"-{abs(hash(name)) % 1000}"))
-
-                if norm in cache["businesses"]:
-                    b = cache["businesses"][norm]
-                    b["last_seen"] = now.isoformat()
-                    if is_own_site and domain not in b.get("own_domains", []):
-                        b["own_domains"].append(domain)
-                        b["has_own_site"] = True
-                    if not is_own_site and domain not in b.get("dir_domains", []):
-                        b["dir_domains"].append(domain)
-                    for p in phones:
-                        if p not in b.get("phones", []):
-                            b["phones"].append(p)
-                    if snippet and len(snippet) > len(b.get("snippet", "")):
-                        b["snippet"] = snippet[:200]
-                else:
-                    cache["businesses"][norm] = {
-                        "name": name, "trade": trade, "phones": phones,
-                        "snippet": snippet[:200], "has_own_site": is_own_site,
-                        "own_domains": [domain] if is_own_site else [],
-                        "dir_domains": [] if is_own_site else [domain],
-                        "first_seen": now.isoformat(), "last_seen": now.isoformat(),
-                        "url": urlkey, "site_quality": None,
-                        "eligibility_state": _elig_state, "eligibility_reason": _elig_reason,
-                    }
-            time.sleep(args.delay)
+    # C1: persist discovery and advance the rotation NOW. Both used to be saved
+    # only at the very end, so a run killed by the cron cap lost its finds and
+    # the next run repeated the same trade group (streaks of 18).
+    cache["last_group"] = group_idx
+    save_cache(cache)
 
     # ── CHECK WEBSITES ──
     log("Checking websites...")
@@ -5893,8 +6232,11 @@ def main():
     for norm, biz in cache["businesses"].items():
         if not biz["has_own_site"] or not biz.get("own_domains"):
             continue
-        if checks_done >= args.max_checks:
-            continue
+        if checks_done >= args.max_checks or not collector_enabled("website_check"):
+            break
+        if _out_of_time():
+            log("Soft deadline reached during website checks")
+            break
         domain = biz["own_domains"][0]
         if domain in checked_domains:
             continue
@@ -5921,54 +6263,18 @@ def main():
             except (TypeError, ValueError):
                 pass
         neg_checks_done += 1
-        biz["site_quality"] = run_collector("website_check", check_website, domain,
-                                            biz.get("trade", ""))
-        sq = biz["site_quality"]
+        sq = run_collector("website_check", check_website, domain, biz.get("trade", ""))
         if sq is None:
-            sq = {"status": "unknown", "confidence": "low", "automation_gaps": [], "emails": []}
-            biz["site_quality"] = sq
-        # Merge phones found on the website into the business entry
-        # SGW-942 B1b: a successful own-site read is AUTHORITATIVE. The old
-        # code only ever appended, so a number extracted from search-result
-        # snippets (or from framework identifiers) stayed on the record
-        # forever even after the real site was read. When the site read is
-        # high-confidence, own-site numbers replace the list; the superseded
-        # values are preserved as evidence, not silently dropped.
-        if sq and sq.get("status") == "up" and sq.get("confidence") == "high" and sq.get("phones"):
-            _prior = list(biz.get("phones") or [])
-            _own = list(sq["phones"])
-            if _prior and sorted(_prior) != sorted(_own):
-                biz["phones_superseded"] = _prior
-            biz["phones"] = _own
-        elif sq and sq.get("phones"):
-            for p in sq["phones"]:
-                if p not in biz.get("phones", []):
-                    biz.setdefault("phones", []).append(p)
-        # Phase 3: Merge emails found on the website into the business entry
-        if sq and sq.get("emails"):
-            existing_emails = biz.get("emails", [])
-            for e in sq["emails"]:
-                if e not in existing_emails:
-                    existing_emails.append(e)
-            biz["emails"] = existing_emails
-        # Compute lead qualification score
-        biz["lead_score"] = qualify_lead(biz, sq)
-        # SGW-941: re-assess eligibility now that the website check merged
-        # phones/emails — a research record without contact at ingest can
-        # become eligible once the site yields a contact path. The score is
-        # recomputed only when the record is eligible; otherwise the next
-        # load-time sweep routes it correctly.
-        if biz.get("eligibility_state") == "research":
-            _state, _reason = assess_eligibility(
-                biz.get("url", "") or (biz.get("own_domains") or [""])[0],
-                biz.get("name", ""), biz.get("trade", ""),
-                biz.get("phones", []), biz.get("own_domains", []))
-            biz["eligibility_state"] = _state
-            biz["eligibility_reason"] = _reason
-            if _state == "eligible":
-                biz["lead_score"] = qualify_lead(biz, sq)
+            if _out_of_time():
+                break    # WE stopped the read; that says nothing about the site
+            # Dated like any other negative read, so the cooldown applies.
+            # Undated, a dead host was retried every run at up to 120 s each.
+            sq = _base_result("unknown", "low", ["timed out — can't verify"])
+        apply_site_read(biz, sq)
         checks_done += 1
-        time.sleep(0.5)
+        if checks_done % CHECKPOINT_EVERY == 0:
+            save_cache(cache)
+        _nap(0.5)
 
     log(f"Websites checked: {checks_done}")
 
@@ -5984,21 +6290,21 @@ def main():
         f"(processing up to {SIGNAL_SWEEP_LIMIT} this run)")
     signal_checks = 0
     for _prio, _neg_score, norm, biz in candidates[:SIGNAL_SWEEP_LIMIT]:
-        if signal_checks >= SIGNAL_SWEEP_LIMIT:
+        if signal_checks >= SIGNAL_SWEEP_LIMIT or _out_of_time():
             break
         biz_name = biz.get("name", "")
         if not biz.get("hiring_checked") and len(biz_name) >= 3:
             log(f"  Hiring signals: {biz_name}")
             run_collector("hiring_signals", search_hiring_signals, biz_name, norm, cache)
             signal_checks += 1
-            time.sleep(6)
-        if signal_checks >= SIGNAL_SWEEP_LIMIT:
+            _nap(6)
+        if signal_checks >= SIGNAL_SWEEP_LIMIT or _out_of_time():
             break
         if not biz.get("review_checked") and len(biz_name) >= 3:
             log(f"  Review signals: {biz_name}")
             run_collector("review_signals", search_review_signals, biz_name, norm, cache)
             signal_checks += 1
-            time.sleep(6)
+            _nap(6)
         # Recompute lead score with new signals
         biz["lead_score"] = qualify_lead(biz, biz.get("site_quality"))
 
@@ -6006,7 +6312,7 @@ def main():
         log(f"Signal checks done: {signal_checks}")
 
     # ── BUYING SIGNALS ──
-    if group.get("_signals"):
+    if group.get("_signals") and not _out_of_time():
         log("Searching buying signals...")
         signal_queries = [
             "site:reddit.com Murrieta contractor recommend",
@@ -6018,6 +6324,8 @@ def main():
         all_seen |= set(g.get("url", "") for g in cache.get("fb_groups", []))
 
         for q in signal_queries:
+            if _out_of_time():
+                break
             results = run_collector("buying_signals", searx_search, q, limit=8, delay=args.delay)
             for r in results or []:
                 url = r.get("url", "")
@@ -6047,10 +6355,12 @@ def main():
                         "title": title[:70], "snippet": snippet[:150],
                         "source": source, "url": key, "date": now.isoformat(),
                     })
-            time.sleep(args.delay)
+            _nap(args.delay)
+
+    if _out_of_time():
+        log("Soft deadline reached — saving and reporting what is done")
 
     # ── SAVE CACHE + BACKUP ──
-    cache["last_group"] = group_idx
     cache["runs"] = cache.get("runs", 0) + 1
     cache["last_run"] = now.isoformat()
     save_cache(cache)
@@ -6062,7 +6372,7 @@ def main():
     # SGW-939: post-run coverage snapshot — always written so the deterministic
     # coverage trend is queryable without a separate invocation.
     try:
-        generate_coverage_report(cache)
+        generate_coverage_report(cache, out_path=REPORT_DIR / SIGNAL_COVERAGE_REPORT)
     except Exception as e:  # noqa: BLE001 — reporting must never kill the run
         log(f"coverage report failed: {e}")
 
