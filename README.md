@@ -25,7 +25,7 @@ Weights live in `SCORING` at the top of `local-biz-92562.py`. Edit there; see `P
 |--------|-----|-----------------|
 | **Repetitive-work load** | 35 | Admin/ops trade (+25); appointment trade with no booking system (+10); observed load such as 24/7 lines, multi-city service or crews (up to +28); more than one phone line (+8) |
 | **Named pain** | 25 | Responsiveness complaints in ≥2 results that are confirmed to be about this business |
-| **Growth & budget** | 25 | Hiring an automatable role (+25 on its own site, +15 elsewhere); generic hiring (+12/+6, never less than the trade prior); trade prior (admin +8, appointment +5); observed multi-line scale (+20) |
+| **Growth & budget** | 25 | Hiring an automatable role (+25 on its own site, +15 elsewhere); generic hiring (+12/+6, never less than the trade prior); trade prior (admin +8, appointment +5); size stated on its own site, such as staff, trucks or offices (+20) |
 | **Digital footing** | 15 | Website score gap, fax, outdated email. A site we could not read earns nothing |
 | **Contactability** | gate | No phone AND no email → tier capped at Cold |
 

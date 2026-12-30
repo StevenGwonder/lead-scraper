@@ -1,5 +1,9 @@
 # Lead logic evaluation, December 2026
 
+> **Superseded in part, 2026-12-30.** The owner chose one list of $2k/month prospects, so
+> the multi-queue design below (Call now / Ask first / Check budget / Small job / Parked)
+> was not built. What was built is `retainer_fit()`; see `docs/obsidian-crm.md`.
+
 Question: before adding tools, is the logic finding businesses that can pay about
 $2,000 a month, and is it telling us what they really need?
 

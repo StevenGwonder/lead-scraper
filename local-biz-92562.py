@@ -24,6 +24,7 @@ import urllib.parse
 import urllib.error
 from collections import Counter, defaultdict
 from datetime import datetime, timezone, timedelta
+from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -1216,6 +1217,42 @@ AUTOMATABLE_ROLES = [
     "appointment coordinator", "office manager", "billing coordinator",
     "accounts receivable", "accounts payable", "bookkeeper",
 ]
+
+# RETAINER FIT: what an open job says the business needs. One table: job titles
+# on the left, the work behind them on the right. Titles only, never bare words
+# ("scheduling", "social media"), which appear on any page.
+ROLE_NEEDS = (
+    (("receptionist", "front desk", "scheduler", "dispatcher", "appointment coordinator",
+      "service coordinator", "call center representative", "customer service rep"),
+     "answering, booking and following up with callers"),
+    (("intake specialist", "intake coordinator", "client intake", "client engagement specialist",
+      "inside sales", "sales coordinator", "sales assistant"),
+     "new-inquiry intake and follow-up"),
+    (("marketing coordinator", "marketing assistant", "marketing specialist", "marketing manager",
+      "social media content creator", "social media manager", "social media coordinator",
+      "social media specialist", "content creator"),
+     "marketing and social media"),
+    (("bookkeeper", "accounts receivable", "accounts payable", "billing coordinator",
+      "billing specialist", "accounting clerk", "accounting assistant", "payroll clerk"),
+     "billing and bookkeeping"),
+    (("administrative assistant", "admin assistant", "administrative coordinator", "office assistant",
+      "office manager", "office administrator", "office coordinator", "data entry",
+      "project coordinator", "operations coordinator", "operations manager", "legal assistant"),
+     "office paperwork and coordination"),
+)
+AUTOMATABLE_ROLES += [t for titles, _need in ROLE_NEEDS for t in titles if t not in AUTOMATABLE_ROLES]
+NEED_UNKNOWN = ("Unknown. Ask: when someone fills out your form or leaves a voicemail, "
+                "who handles it, and what happens next?")
+# Verbs that say a job is open today, as opposed to a standing "join our team" page.
+OPENING_VERBS = {"now hiring", "we're hiring", "we are hiring", "apply now", "apply today",
+                 "open position", "job opening"}
+NO_OPENINGS_RE = re.compile(
+    r"\b(?:no|not)\b[^.]{0,30}\b(?:openings?|open positions?|positions? available|hiring)\b", re.I)
+SIZE_MIN = {"people": 10, "lawyers": 4, "vehicles": 5, "sites": 2}   # enough to carry a retainer
+SIZE_MAX = {"people": 250, "sites": 25, "phones": 15}                # a corporation, not a local buyer
+SITE_AUDIT_REV = 2             # raise when check_website learns to see something new
+SITE_REREAD_DAYS = 30          # openings come and go: read a good site again after this
+SITE_REREAD_LIMIT = 8          # good sites read again per run
 # T6: Hiring verbs that prove the page is an actual job posting, not a query echo
 HIRING_VERBS = [
     "now hiring", "we're hiring", "we are hiring", "join our team",
@@ -1240,6 +1277,112 @@ HIRING_VERB_RE = _phrase_re(HIRING_VERBS)
 def _phrase_hits(rx, text):
     """Distinct phrases of a _phrase_re matcher found in text, in page order."""
     return list(dict.fromkeys(m.group(1).lower() for m in rx.finditer(text or "")))
+
+
+ROLE_TITLE_RE = _phrase_re([t for titles, _need in ROLE_NEEDS for t in titles])
+_NUMBER_WORDS = {w: n for n, w in enumerate(
+    "two three four five six seven eight nine ten".split(), 2)}
+_SIZE_RE = re.compile(
+    r"\b(\d{1,3}(?:,\d{3})+|\d+|" + "|".join(_NUMBER_WORDS) + r")\s*\+?\s+(?:[a-z-]+\s+)?"
+    r"(?:(employees|team members|staff members|technicians|electricians|plumbers|roofers|installers)"
+    r"|(attorneys|lawyers)|(trucks|vans|vehicles)|(locations|offices|branches))\b", re.I)
+_STREET_CITY_RE = re.compile(
+    r"\b\d{2,6}\s+(?:(?!\bCA\b)[\w .,#&-]){5,70}?[ ,]+"
+    r"((?:(?:San|Santa|Los|La|El|Lake|Palm|Rancho|Moreno|Costa|Long|Newport|Sun) )?[A-Z][a-z]+),?\s+CA\.?,?\s+9\d{4}")
+
+
+def need_for_role(role):
+    """The work behind a job title, or ""."""
+    role = (role or "").lower()
+    return next((need for titles, need in ROLE_NEEDS if role in titles), "")
+
+
+def _size_facts(text, phones=(), posts=()):
+    """Evidence of size stated on the business's own pages.
+
+    {"proof": sentence or "", "too_big": sentence or ""}. A second phone number
+    is NOT evidence: it is usually a fax, a cell or a toll-free line."""
+    best = {}
+    for m in _SIZE_RE.finditer(text or ""):
+        n = _NUMBER_WORDS.get(m.group(1).lower()) or int(m.group(1).replace(",", ""))
+        if re.fullmatch(r"(?:19|20)\d\d", m.group(1)):
+            continue                     # "Since 2017 the installers ..."
+        kind = ("people", "lawyers", "vehicles", "sites")[[bool(g) for g in m.groups()[1:]].index(True)]
+        if n > best.get(kind, (0, ""))[0]:
+            best[kind] = (n, " ".join(m.group(0).split()))
+    big = [t for k, (n, t) in best.items() if n > SIZE_MAX.get(k, 10**9)]
+    if len(phones) > SIZE_MAX["phones"]:
+        big.append(f"{len(phones)} phone numbers on its site")
+    proof = [t for k, (n, t) in best.items() if n >= SIZE_MIN[k]]
+    cities = list(dict.fromkeys(m.group(1) for m in _STREET_CITY_RE.finditer(text or "")))
+    if len(cities) >= SIZE_MIN["sites"]:
+        proof.append("offices in " + " and ".join(cities[:3]))
+    if len(posts) >= 2:
+        proof.append(f"{len(posts)} office jobs open at once")
+    return {"proof": "; ".join(proof), "too_big": "; ".join(big)}
+
+
+def _role_posts(html, page_url, base_domain):
+    """Links on a careers page whose text is an office job title."""
+    posts = {}
+    for href, inner in re.findall(r'(?is)<a\b[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', html or ""):
+        label = " ".join(unescape(re.sub(r"<[^>]+>", " ", inner)).split())
+        role = _phrase_hits(ROLE_TITLE_RE, label)
+        if role and len(label) <= 80:
+            url = _absolutize(href, page_url, base_domain) or href
+            if url.startswith("http"):
+                posts.setdefault(label.lower(), {"title": label, "role": role[0], "url": url})
+    return list(posts.values())[:6]
+
+
+def retainer_fit(biz):
+    """Does this belong on the $2k/month call list? See docs/obsidian-crm.md.
+
+    "Retainer" needs BOTH a reason now (an open job, or corroborated complaints
+    about slow response) AND proof of size. Anything missing is "Unproven", with
+    what is missing; "No" is positive evidence of the wrong kind of buyer.
+    Website quality counts for nothing here."""
+    sq = biz.get("site_quality") or {}
+    size = sq.get("size") or {}
+    out = {"verdict": "Unproven", "why_now": "", "need": NEED_UNKNOWN, "role": "",
+           "url": "", "size": size.get("proof", ""), "missing": ""}
+    staffing = biz.get("trade") == "Recruiting" or re.search(
+        r"\b(?:staffing|recruit\w*|employment)\b", biz.get("name") or "", re.I)
+    blocked = (("duplicate record" if biz.get("_retired") else "")
+               or ("" if biz.get("eligibility_state") == "eligible" else biz.get("eligibility_reason") or "not vetted")
+               or (f"too big: {size['too_big']}" if size.get("too_big") else "")
+               or ("staffing firm: its job ads are for its clients" if staffing else ""))
+    if blocked:
+        return {**out, "verdict": "No", "missing": blocked}
+    own = sq.get("own_site_hiring") or {}
+    posts = own.get("posts") or []
+    board = [r for r in _strong_rows(biz, "hiring_signals")
+             if _phrase_hits(ROLE_TITLE_RE, f"{r.get('title')} {r.get('snippet')}")]
+    if posts:
+        out.update(role=posts[0]["title"], url=posts[0]["url"], need=need_for_role(posts[0]["role"]),
+                   why_now="Job page open for: " + ", ".join(p["title"] for p in posts[:3]))
+    elif any(need_for_role(r) for r in own.get("roles") or []):
+        role = next(r for r in own["roles"] if need_for_role(r))
+        out.update(role=role, url=own.get("url", ""), need=need_for_role(role),
+                   why_now=f"Careers page mentions: {role}")
+    elif board:
+        role = _phrase_hits(ROLE_TITLE_RE, f"{board[0].get('title')} {board[0].get('snippet')}")[0]
+        out.update(role=role, url=board[0].get("url", ""), need=need_for_role(role),
+                   why_now=f"Job ad for: {role}")
+    elif corroborated(_complaint_rows(biz)):
+        out.update(why_now="Several reviews complain about slow or no response",
+                   need="answering, booking and following up with callers",
+                   url=_complaint_rows(biz)[0].get("url", ""))
+    elif (sq.get("own_site_opening") or {}).get("url"):
+        out.update(why_now="Hiring field or other staff (not an office job)",
+                   url=sq["own_site_opening"]["url"])
+    if sq.get("unconfirmed") and out["why_now"]:
+        out["why_now"] += " (not seen on the last visit, check it)"
+    missing = ([] if out["why_now"] else ["a reason now"]) + ([] if out["size"] else ["proof of size"])
+    out["missing"] = " and ".join(missing)
+    if not missing:
+        out["verdict"] = "Retainer"
+    return out
 
 
 # NWP-LEAD-15/18 (2026-09-12): first-party careers/apply page discovery.
@@ -1601,6 +1744,19 @@ def log(msg):
     print(f"[local-biz] {msg}", file=sys.stderr)
 
 
+_SEARCHES = {"n": 0}        # requests sent to SearXNG by this process
+
+
+def _note_search_usage(cache, now):
+    """Count requests per month: every engine behind SearXNG spends one of its
+    free searches on each, and a spent free tier looks like "nothing found"."""
+    usage = cache.setdefault("search_usage", {})
+    month = now.strftime("%Y-%m")
+    usage[month] = usage.get(month, 0) + _SEARCHES["n"]
+    _SEARCHES["n"] = 0
+    log(f"Searches sent this month: {usage[month]}")
+
+
 class SearchResults(list):
     """Search hits plus `ok`: did the search actually run? An empty list with
     ok=False is an outage, not "nothing found" (AGENTS.md §1b)."""
@@ -1616,6 +1772,7 @@ def searx_search(query, limit=15, retries=1, delay=5):
     params = urllib.parse.urlencode({"q": query, "format": "json", "limit": limit})
     url = f"{SEARXNG}?{params}"
     for attempt in range(retries + 1):
+        _SEARCHES["n"] += 1
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=20) as resp:
@@ -1829,6 +1986,8 @@ def is_aggregator(title, url):
 UNASSIGNED_AREA_CODES = {
     "200", "211", "222", "311", "333", "411", "444", "511", "555",
     "611", "666", "711", "777", "811", "911", "999", "000", "111",
+    # non-geographic "personal" codes; (526) 724-3879 was an image version id
+    "521", "522", "523", "524", "525", "526", "527", "528", "529",
 }
 # Classic placeholder constants that appear in test data / template code.
 # SGW-942 B1c: the INT32-max FAMILY, not just the exact value — Policygenius
@@ -1891,6 +2050,21 @@ def _normalize_phone(raw):
     return f"({digits[:3]}) {digits[3:6]}-{digits[6:]}"
 
 
+def _fax_numbers(text):
+    """Numbers labelled as a fax line, in readable text or raw HTML."""
+    found = set()
+    for m in re.finditer(r"\+?1?[\s.-]*\(?\d{3}\)?[\s.-]*\d{3}[\s.-]*\d{4}(?!\d)", text or ""):
+        before = re.sub(r"<[^<>]*$", " ", text[max(0, m.start() - 200):m.start()])
+        if re.search(r"\bfax(?:\s*(?:number|no\.?|#))?\W*$", re.sub(r"<[^>]*>|&\w+;", " ", before), re.I):
+            found.add(_normalize_phone(m.group(0)))
+    return found - {None}
+
+
+def _voice_only(phones, fax):
+    """Drop fax lines, unless that would leave no number at all ("Phone/Fax:")."""
+    return [p for p in phones if p not in fax] or list(phones)
+
+
 def extract_phones(text):
     """Extract US phone numbers. Fix 6: broader regex for more formats.
     Research 2026-08 / SGW-938 B1: NANP validation via _normalize_phone —
@@ -1930,7 +2104,7 @@ def extract_phones(text):
             continue          # embedded in a longer token (CSS class / UUID)
         # NB: guard the empty string — `"" in "-_./"` is True, which would
         # reject every number sitting at the start/end of the text.
-        if (before and before in "-_./") or (after and after in "-_./"):
+        if (before and before in "-_./=?&") or (after and after in "-_./"):
             continue          # hash / UUID / version-fragment neighbour
         bare.append(m.group(0))
     candidates = separated + bare
@@ -1940,7 +2114,7 @@ def extract_phones(text):
         if formatted and formatted not in seen:
             seen.add(formatted)
             result.append(formatted)
-    return result[:3]
+    return _voice_only(result, _fax_numbers(text))[:3]
 
 
 # SSL context that tolerates expired/bad certs — many small biz sites have these
@@ -2401,6 +2575,11 @@ def _find_careers_link(html, base_url, base_domain):
         if CAREERS_LINK_RE_STRONG.search(blob):
             return full
         segments = [s for s in path.split("/") if s]
+        # "Employment" as a whole menu entry is a careers page; inside a law
+        # firm's practice areas it is a service.
+        if (segments and segments[-1] in ("employment", "employment-opportunities")
+                and not re.search(r"practice|service|attorney|lawyer", path)):
+            return full
         if any(seg in CAREERS_LINK_TOKENS_WEAK for seg in segments) and not best:
             best = full
     return best
@@ -2557,16 +2736,20 @@ def check_website(domain, trade=""):
     # bounded on the cron host.
     careers = None
     careers_url = ""
+    posts = []
     careers_link = _find_careers_link(html, page["final_url"], base)
     if careers_link and fetches < MAX_FETCHES:
         fetches += 1
         car = _fetch_html(careers_link, retries=0)
-        if car["ok"]:
-            careers = _parse_page(car["html"])
+        careers = _parse_page(car["html"]) if car["ok"] else None
+        if careers and _block_rule(car["html"].lower(), careers["words"]):
+            careers = None       # a challenge page served as "200 OK" is not a careers page
+        if careers:
             pages.append(careers)
             careers_url = car.get("final_url") or careers_link
             scanned.append(careers_url)
             combined += "\n" + car["html"]
+            posts = _role_posts(car["html"], careers_url, base)
 
     for link in sub_links:
         if fetches >= MAX_FETCHES:
@@ -2642,6 +2825,8 @@ def check_website(domain, trade=""):
             if formatted not in page_phones:
                 page_phones.append(formatted)
 
+    page_phones = _voice_only(page_phones, _fax_numbers(combined))
+
     has_outdated_email = any(any(od in addr for od in OUTDATED_EMAIL_DOMAINS) for addr in emails)
 
     # ── NWP-LEAD-15/18: first-party hiring evidence from the OWN careers page ──
@@ -2649,8 +2834,9 @@ def check_website(domain, trade=""):
     # the full automatable_role weight (25) rather than the weak 15. Only
     # assert when the page was actually read — a fetch failure yields no claim
     # (AGENTS.md 1b).
-    own_site_hiring = None
-    if careers:
+    own_site_hiring = own_site_opening = None
+    openings_closed = bool(careers and NO_OPENINGS_RE.search(careers["text"]))
+    if careers and not openings_closed:
         roles = _phrase_hits(AUTOMATABLE_ROLE_RE, careers["text"])
         verbs = _phrase_hits(HIRING_VERB_RE, careers["text"])
         if roles and verbs:
@@ -2660,7 +2846,10 @@ def check_website(domain, trade=""):
                 "source_kind": "own_site",
                 "roles": roles[:6],
                 "verbs": verbs[:3],
+                "posts": posts,
             }
+        elif OPENING_VERBS & set(verbs):
+            own_site_opening = {"url": careers_url, "verbs": verbs[:3]}
 
     # NWP-LEAD-18: observed operational load. `complete` = the read was not
     # truncated, so the page can actually be observed (AGENTS.md §1b). Scanned
@@ -2672,7 +2861,11 @@ def check_website(domain, trade=""):
 
     return {"status": "up", "confidence": "high",
             "website_score": website_score, "automation_gaps": gaps,
-            "own_site_hiring": own_site_hiring,
+            "own_site_hiring": own_site_hiring, "own_site_opening": own_site_opening,
+            "openings_closed": openings_closed,
+            "size": _size_facts(visible, page_phones, posts),
+            # a careers page we could not open is UNKNOWN: come back for it soon
+            "audit_rev": 0 if careers_link and not careers else SITE_AUDIT_REV,
             "load_signals": load,
             "load_signal_total": min(sum(s["weight"] for s in load), LOAD_SIGNAL_MAX),
             "platform": platform, "words": words, "phones": page_phones,
@@ -3005,8 +3198,10 @@ def qualify_lead(biz, sq):
     elif verified and trade in SCORING["appointment_trades"]:
         trade_prior, prior_reason = GB["trade_appt"], "appointment trade"
     prior_reason += f" — budget proxy (+{trade_prior})"
-    _load = (sq.get("load_signal_total") or 0) if (len(phones_list) > 1
-             or len(biz.get("own_domains", [])) > 1) else 0
+    # A second phone number or domain used to unlock this. On 16 real leads those
+    # were faxes, cells, an image id and merged strangers, and the +20 put a
+    # one-man handyman above every firm that was actually hiring.
+    _load = (sq.get("load_signal_total") or 0) if (sq.get("size") or {}).get("proof") else 0
     scale = GB["observed_scale"] if verified and _load >= LOAD_HOT_MIN else 0
     if hiring_role_match:
         if strong_hiring:
@@ -3036,7 +3231,7 @@ def qualify_lead(biz, sq):
         # floor (QC follow-up M2); `scale` was computed once for both.
         if scale:
             gb += GB["observed_scale"]
-            reasons.append(f"observed multi-site/multi-line scale — budget proxy "
+            reasons.append(f"size shown on its own site: {sq['size']['proof']} "
                            f"(+{GB['observed_scale']})")
     # NWP-LEAD-18 CAP COLLISION FIX: multi-location/multi-phone used to add to
     # growth_budget, whose max is 25 — and an automatable-role hire alone awards
@@ -4587,7 +4782,9 @@ def _test_qc9_fixes():
 
     # M2: hiring evidence cannot cancel the observed-scale award.
     up = {"status": "up", "confidence": "high", "website_score": 5,
-          "automation_gaps": [], "load_signal_total": LOAD_HOT_MIN}
+          "automation_gaps": [], "load_signal_total": LOAD_HOT_MIN,
+          "size": {"proof": "12 trucks", "too_big": ""}}
+    no_size = {**up, "size": {"proof": "", "too_big": ""}}
     job = {"title": "Now hiring", "url": "https://j.com/1", "entity_match": "strong",
            "source_kind": "job_board"}
 
@@ -4596,9 +4793,8 @@ def _test_qc9_fixes():
                "hiring_signals": list(rows)}
         return qualify_lead(biz, sq)["breakdown"]["growth_budget"]
     assert gb("Plumbing", up) == 5 + 20, f"M2 fail: hiring + observed load = {gb('Plumbing', up)}"
-    assert gb("Plumbing", up, phones=("(951) 225-1131",)) == 6, \
-        f"M2 fail: no observed load should not add scale ({gb('Plumbing', up, phones=('(951) 225-1131',))})"
-    assert gb("Accounting", up, phones=("(951) 225-1131",)) == 8, "M2 fail: admin prior floor"
+    assert gb("Plumbing", no_size) == 6, "a second phone number is not proof of size"
+    assert gb("Accounting", no_size, phones=("(951) 225-1131",)) == 8, "M2 fail: admin prior floor"
     assert gb("Plumbing", {"status": "blocked", "confidence": "low", "load_signal_total": 99}) == 6, \
         "M2 fail: unread site earned observed scale"
 
@@ -4650,6 +4846,97 @@ def _test_qc_fixes():
     _test_c6_unfreeze()
     _test_c7_search_outage_and_freshness()
     _test_c8_provenance_and_repair_modes()
+    _test_retainer_fit()
+
+
+def _test_retainer_fit():
+    """The $2k list, on shapes taken from 16 real leads (2026-12-30)."""
+    # phones: a fax and an image version id are not second lines
+    assert extract_phones("Tel: 951-735-1145 Fax: 951-735-9683") == ["(951) 735-1145"]
+    assert extract_phones('Fax:</b> <a href="tel:951-735-9683">951-735-9683</a> Tel 951-735-1145') == ["(951) 735-1145"]
+    assert extract_phones("Phone/Fax: 951-735-9683") == ["(951) 735-9683"], "only number must survive"
+    assert extract_phones('<img src="a.jpg?v=5267243879">') == []
+
+    # careers link called "Employment", but not a law firm's practice area
+    def link(href, text="Employment"):
+        return _find_careers_link(f'<a href="{href}">{text}</a>', "https://a.com/", "a.com")
+    assert link("/about-us/employment/") and not link("/practice-areas/employment/")
+    assert not link("/employment-defense/")
+
+    home = _FILLER + '<a href="/careers">Careers</a><a href="tel:9512251131">Call</a>'
+
+    def lead(careers, extra="", trade="Law Office", name="Grey Legal Group", **kw):
+        sq = _read_fake_site(home + extra, trade=trade, careers=careers)
+        biz = {"name": name, "trade": trade, "phones": sq["phones"], "own_domains": ["a.com"],
+               "eligibility_state": "eligible", **kw}
+        apply_site_read(biz, sq)
+        return retainer_fit(biz)
+    two = ('<h1>Join our team</h1><a href="/ces/">Client Engagement Specialist</a>'
+           '<a href="/smc/">Social Media Content Creator</a>')
+    f = lead(two)
+    assert (f["verdict"], f["role"], f["need"]) == (
+        "Retainer", "Client Engagement Specialist", "new-inquiry intake and follow-up"), f
+    assert f["url"].endswith("/ces/")
+    f = lead('<h1>Join our team</h1><a href="/ces/">Bookkeeper</a>')
+    assert (f["verdict"], f["missing"]) == ("Unproven", "proof of size"), f
+    f = lead("<h1>We\u2019re hiring electricians</h1>", "<p>Our 14 trucks</p>", "Electrical")
+    assert f["verdict"] == "Retainer" and f["need"] == NEED_UNKNOWN, f
+    f = lead("<h1>Careers</h1><p>We are hiring? There are no current openings.</p>", "<p>Our 14 trucks</p>")
+    assert (f["verdict"], f["missing"]) == ("Unproven", "a reason now"), f
+    assert lead(two, "<p>650 employees</p>")["verdict"] == "No"
+    assert lead(two, name="United Employment Solutions")["verdict"] == "No"
+    assert retainer_fit({"name": "Acme Fiduciary", "eligibility_state": "research"})["verdict"] == "No"
+    addr = "<p>29970 Technology Dr, Murrieta, CA 92563</p><p>11440 W Bernardo Ct, San Diego, CA 92127</p>"
+    assert lead(two, addr)["size"].startswith("offices in Murrieta and San Diego")
+    assert not _size_facts("Serving Murrieta, CA 92562, Temecula, CA 92591")["proof"], "a service area is not an office"
+    assert _size_facts("Since 2017 The installers were great") == {"proof": "", "too_big": ""}, "a year is not a headcount"
+
+    # one visit that misses the evidence keeps it, marked; a second miss, or the
+    # page saying so, drops it
+    full = home + "<p>Our 14 trucks</p>"
+    open_, bare = "<h1>Join our team</h1><a href='/b'>Bookkeeper</a>", _FILLER
+    biz = {"name": "Acme Fiduciary", "own_domains": ["a.com"], "eligibility_state": "eligible"}
+    seen = []
+    for page, jobs in ((full, open_), (bare, ""), (bare, ""), (full, open_),
+                       (full, "<p>There are no current openings.</p>")):
+        apply_site_read(biz, _read_fake_site(page, careers=jobs))
+        biz["phones"] = ["(951) 225-1131"]
+        f = retainer_fit(biz)
+        seen.append((f["verdict"], "not seen" in f["why_now"], biz["site_quality"]["audit_rev"] == SITE_AUDIT_REV))
+    assert seen == [("Retainer", False, True), ("Retainer", True, False), ("Unproven", False, True),
+                    ("Retainer", False, True), ("Unproven", False, True)], seen
+    assert _read_fake_site(home)["audit_rev"] == 0, "an unreadable careers page must be tried again soon"
+
+    # strangers who share a page title stay separate; one firm with two sites does not split
+    now = datetime.now(timezone.utc)
+    cache = {"businesses": {}}
+    index = _sighting_index(cache)
+    for host in ("restorationmurrietaca.com", "moldfix.net"):
+        ingest_search_result(cache, {"url": f"https://{host}/", "title": "Water Damage Restoration",
+                                     "content": "(951) 225-1131 Murrieta, CA"}, "Restoration", now, index)
+    assert len(cache["businesses"]) == 2, f"strangers merged: {list(cache['businesses'])}"
+    for host in ("greylaw.com", "thegreylegalgroup.com"):
+        ingest_search_result(cache, {"url": f"https://{host}/", "title": "The Grey Legal Group",
+                                     "content": "(951) 587-8970 Murrieta, CA"}, "Law Office", now, index)
+    grey = [b for b in cache["businesses"].values() if "Grey" in b["name"]]
+    assert len(grey) == 1 and len(grey[0]["own_domains"]) == 2, "one firm with two sites was split"
+    _repair_identity(grey[0])
+    assert grey[0]["own_domains"][0] == "thegreylegalgroup.com", "the site named after the firm is read first"
+
+    # a good site is read again; a failed second read keeps the first
+    import unittest.mock as mock
+    good = {"status": "up", "confidence": "high", "website_score": 5, "automation_gaps": [], "phones": []}
+    biz = {"name": "Acme Fiduciary", "own_domains": ["acmefid.com"], "eligibility_state": "eligible",
+           "phones": ["(951) 225-1131"], "site_quality": good}
+    cache = {"businesses": {"a": biz}}
+    with mock.patch.dict(globals(), {"check_website": lambda *a: _base_result("unknown", "low", ["x"]),
+                                     "_nap": lambda s: None}):
+        assert reread_sites(cache, now, 5) == 1 and biz["site_quality"] is good, "failed re-read replaced a good one"
+        assert reread_due(cache, now) == [], "a failed re-read must cool down"
+    biz.pop("reread_tried_at")
+    biz["site_quality"] = {**good, "audit_rev": SITE_AUDIT_REV, "observed_at": now.isoformat()}
+    assert reread_due(cache, now) == []
+    assert len(reread_due(cache, now + timedelta(days=SITE_REREAD_DAYS + 1))) == 1
 
 
 def _read_fake_site(home, trade="Plumbing", host="example-plumbing.com", truncated=False, **subpages):
@@ -5014,7 +5301,7 @@ def _test_c8_provenance_and_repair_modes():
             c = {"businesses": {"up": rec("fine.com", "up"), "dead": rec("dead.com", "up"),
                                 "blocked": rec("wall.com", "blocked"),
                                 "new": rec("new.com", "up")}}
-            c["businesses"]["new"]["site_quality"]["block_rule"] = ""
+            c["businesses"]["new"]["site_quality"]["audit_rev"] = SITE_AUDIT_REV
             backfill_sites(c, 1)
             assert c["businesses"]["blocked"]["site_quality"]["status"] == "up", "C8 fail: blocked site not first"
             done = backfill_sites(c, 9)
@@ -5216,6 +5503,11 @@ def _abort_on_unreadable_cache(err):
     raise SystemExit(2)
 
 
+def stamp_retainer_fit(cache):
+    for biz in cache["businesses"].values():
+        biz["retainer_fit"] = retainer_fit(biz)
+
+
 def load_cache():
     """Load the cache, re-apply the identity/eligibility sweeps, then prune.
 
@@ -5282,6 +5574,9 @@ def load_cache():
     # Correct handling: when records share a number, MERGE the
     # duplicates into the richest record and retire the others.
     # Never delete the number itself.
+    for biz in cache["businesses"].values():
+        if not biz.get("_retired"):
+            _repair_identity(biz)
     merged = merge_duplicate_records(cache)
     if merged:
         log(f"duplicate records merged: {merged}")
@@ -5312,6 +5607,7 @@ def load_cache():
     # if it slipped the crawl-time check.
     _elig_counts = apply_eligibility_sweep(cache)
     log(f"eligibility sweep: {_elig_counts}")
+    stamp_retainer_fit(cache)
     _stamp_warm(cache, now)
     before = len(cache["businesses"])
     cache["businesses"] = {k: v for k, v in cache["businesses"].items() if _retain(v, now)}
@@ -5766,6 +6062,9 @@ def pitch_for(biz):
     hiring, role = _hiring_facts(biz)
     if corroborated(_complaint_rows(biz)):
         return "never miss another intake call — customers say you're slow to respond, we fix that"
+    fit = retainer_fit(biz)
+    if fit["role"]:
+        return f"you're hiring for {fit['role']}: we take the {fit['need']} off that desk"
     if role:
         return "the role you're hiring for is eating your margins — we take that workload off your plate"
     if trade in ADMIN_TRADES:
@@ -5935,6 +6234,16 @@ def generate_html_report(cache, zip_code="92562", prev_run=None):
 
         html += '</div>'
         return html
+
+    # CALL LIST: a reason now and proof of size (retainer_fit), whatever the score
+    call_list = [b for b in businesses.values() if (b.get("retainer_fit") or {}).get("verdict") == "Retainer"]
+    call_list.sort(key=lambda b: (b.get("lead_score") or {}).get("score", 0), reverse=True)
+    if call_list:
+        cards.append('<div class="section"><div class="section-title"><h2>\U0001f4de Call List \u2014 Retainer Fit</h2>'
+                     f'<span class="badge badge-hot">{len(call_list)}</span></div>'
+                     + "".join(render_lead_card(b) for b in call_list) + '</div>')
+        hot = [b for b in hot if b not in call_list]
+        warm = [b for b in warm if b not in call_list]
 
     # HOT LEADS — show all, sorted by score
     if hot:
@@ -6675,6 +6984,61 @@ def _stamp_entity_matches(biz):
         biz["hiring_role_match"] = _hiring_facts(biz)[1]
 
 
+_BRANDISH = {"valley", "quality", "premier", "elite", "inland", "empire", "pros", "pro", "best",
+             "top", "first", "one", "all", "new", "north", "south", "east", "west", "master",
+             "trusted", "affordable", "family", "professional", "local", "plus", "custom"}
+
+
+def _has_distinctive_name(name):
+    """False for names two strangers could both use ("Water Damage Restoration")."""
+    return any(len(w) >= 3 and not w.isdigit() and w not in IDENTITY_NOISE for w in _name_words(name))
+
+
+def _is_service_phrase(name):
+    """A page title that names a service and nobody: "Tree Trimming Services"."""
+    words = [w for w in _name_words(name) if len(w) >= 3 and w != "and"]
+    places = {w for c in LOCAL_CITIES for w in c.split()}
+    return bool(words) and not any(w not in _SERVICE_WORDS or w in places or w in _BRANDISH for w in words)
+
+
+_SERVICE_WORDS = IDENTITY_NOISE | {"replacement", "remediation", "cleanup"}
+
+
+def _primary_domain_first(biz):
+    """Put the domain that spells the business's name first; it is the one read."""
+    domains = biz.get("own_domains") or []
+    name = _squeeze(biz.get("name"))
+    match = [d for d in domains if len(stem := _squeeze(_strip_www(d).rsplit(".", 1)[0])) >= 6
+             and (stem in name or name in stem)]
+    if match and match[0] != domains[0]:
+        biz["own_domains"] = [match[0]] + [d for d in domains if d != match[0]]
+        (biz.get("site_quality") or {}).pop("audit_rev", None)     # read the right site next
+
+
+def _repair_identity(biz):
+    """Undo, on cached records, what older extraction and dedupe rules got wrong."""
+    biz["name"] = re.sub(r"\s*(?:\.{3}|\u2026)$", "", biz.get("name") or "")
+    sq = biz.get("site_quality") or {}
+    domains = biz.get("own_domains") or []
+    if len(domains) > 1 and not _has_distinctive_name(biz["name"]):
+        # strangers filed under one page title: keep the site we read, and let
+        # discovery find the others again under their own names
+        biz["own_domains"], biz["domains_split"] = domains[:1], domains[1:]
+        if sq.get("phones"):
+            biz["phones"] = list(sq["phones"])
+    if domains and _is_service_phrase(biz["name"]):
+        biz["name"] = _domain_brand_name(domains[0]) or biz["name"]
+    _primary_domain_first(biz)
+    if sq.get("text_gz"):
+        text = unpack_text(sq["text_gz"])
+        fax = _fax_numbers(text)
+        for rec in (biz, sq):
+            if fax and rec.get("phones"):
+                rec["phones"] = _voice_only(rec["phones"], fax)
+        if "size" not in sq:
+            sq["size"] = _size_facts(text, sq.get("phones") or [])
+
+
 def _record_richness(biz):
     """Merge heuristic: how much real evidence a record carries. The richest
     record wins and absorbs the others — we never merge into an emptier one
@@ -6891,7 +7255,7 @@ def backfill_sites(cache, limit):
     todo = []
     for biz in cache.get("businesses", {}).values():
         sq = biz.get("site_quality") or {}
-        if (not sq or "block_rule" in sq or not biz.get("own_domains") or biz.get("_retired")
+        if (not sq or sq.get("audit_rev", 0) >= SITE_AUDIT_REV or not biz.get("own_domains") or biz.get("_retired")
                 or biz.get("directory_record") or biz.get("eligibility_state") == "rejected"
                 or (biz.get("backfill_tried_at") or "") > recent):
             continue
@@ -6913,6 +7277,44 @@ def backfill_sites(cache, limit):
         time.sleep(1)       # be polite to small-business hosts
     save_cache(cache)
     log(f"Backfill: {dict(done)}; {max(0, len(todo) - limit)} left")
+    return done
+
+
+def reread_due(cache, now):
+    """Sites read successfully once and due again, most useful first. They used
+    to be read once and never again, so a job opened later was never seen."""
+    old = (now - timedelta(days=SITE_REREAD_DAYS)).isoformat()
+    retry = (now - timedelta(days=NEGATIVE_SITE_COOLDOWN_DAYS)).isoformat()
+    due = []
+    for biz in cache["businesses"].values():
+        sq = biz.get("site_quality") or {}
+        if (sq.get("status") != "up" or not biz.get("own_domains") or biz.get("_retired")
+                or biz.get("directory_record") or biz.get("eligibility_state") != "eligible"
+                or (biz.get("reread_tried_at") or "") > retry):
+            continue
+        current = sq.get("audit_rev", 0) >= SITE_AUDIT_REV
+        if current and (sq.get("observed_at") or "") > old:
+            continue
+        due.append((current, -((biz.get("lead_score") or {}).get("score") or 0), len(due), biz))
+    return [d[-1] for d in sorted(due)]
+
+
+def reread_sites(cache, now, limit):
+    """Read due sites again. A failed read never replaces a good one."""
+    done = 0
+    for biz in reread_due(cache, now)[:max(0, limit)]:
+        if _out_of_time():
+            break
+        sq = run_collector("website_check", check_website, biz["own_domains"][0], biz.get("trade", ""))
+        if sq is None and _out_of_time():
+            break
+        biz["reread_tried_at"] = now.isoformat()
+        if sq and sq.get("status") == "up":
+            apply_site_read(biz, sq)
+        done += 1
+        _nap(0.5)
+    if done:
+        log(f"Sites read again: {done}")
     return done
 
 
@@ -7032,6 +7434,8 @@ def ingest_search_result(cache, r, trade, now, index):
         brand = _domain_brand_name(domain)
         if brand:
             name = brand
+    if is_own_site and _is_service_phrase(name):
+        name = _domain_brand_name(domain) or name
     phones = extract_phones(title + " " + snippet)
 
     # SGW-941: eligibility gate at ingest — rejected entities
@@ -7050,6 +7454,13 @@ def ingest_search_result(cache, r, trade, now, index):
     # T11: no-domain businesses get a hash suffix so distinct firms with similar names don't collide
     norm = known or (re.sub(r'[^a-z0-9]', '', name.lower())[:20]
                      + ("" if is_own_site else f"-{abs(hash(name)) % 1000}"))
+    # Same key, another website: the same business only when the whole name
+    # matches and is a name nobody else would use.
+    twin = cache["businesses"].get(norm)
+    if (is_own_site and not known and twin and twin.get("own_domains")
+            and domain not in twin["own_domains"]
+            and not (_has_distinctive_name(name) and _squeeze(name) == _squeeze(twin.get("name")))):
+        norm = re.sub(r"[^a-z0-9]", "", domain)
     index["url"][urlkey] = norm
     if is_own_site:
         index["domain"].setdefault(domain, norm)
@@ -7079,9 +7490,28 @@ def ingest_search_result(cache, r, trade, now, index):
         }
 
 
+def _keep_unconfirmed(old, new):
+    """One visit that misses an opening or the size proof is not proof they are
+    gone: the same site returned both answers minutes apart (2026-12-30). Keep the
+    old evidence once, marked, and read again soon; a second miss drops it."""
+    if new.get("status") != "up" or old.get("unconfirmed"):
+        return
+    kept = False
+    hiring = ("own_site_hiring", "own_site_opening")
+    if not new.get("openings_closed") and not any(new.get(k) for k in hiring):
+        for k in hiring:
+            if old.get(k):
+                new[k], kept = old[k], True
+    if (old.get("size") or {}).get("proof") and not (new.get("size") or {}).get("proof"):
+        new["size"], kept = old["size"], True
+    if kept:
+        new["unconfirmed"], new["audit_rev"] = True, 0
+
+
 def apply_site_read(biz, sq):
     """Store one check_website() result on a record: contact paths, score and
     eligibility. Shared by the crawl loop and --backfill-sites."""
+    _keep_unconfirmed(biz.get("site_quality") or {}, sq)
     biz["site_quality"] = sq
     # Merge phones found on the website into the business entry
     # SGW-942 B1b: a successful own-site read is AUTHORITATIVE. The old
@@ -7355,6 +7785,8 @@ def main():
         _nap(0.5)
 
     log(f"Websites checked: {checks_done}")
+    if collector_enabled("website_check"):
+        reread_sites(cache, now, min(SITE_REREAD_LIMIT, args.max_checks - checks_done))
 
     # ── PHASE 2: HIRING + REVIEW SIGNALS — bounded coverage sweep (SGW-939) ──
     # Replaces the old "top 8 by score, every run" loop which re-checked the
@@ -7441,6 +7873,8 @@ def main():
     # ── SAVE CACHE + BACKUP ──
     cache["runs"] = cache.get("runs", 0) + 1
     cache["last_run"] = now.isoformat()
+    stamp_retainer_fit(cache)
+    _note_search_usage(cache, now)
     save_cache(cache)
 
     if args.backup:

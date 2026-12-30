@@ -1,0 +1,141 @@
+filters:
+  and:
+    - file.inFolder("20 - Projects/23 - North Pro Projects/Leads")
+    - note.type == "lead"
+properties:
+  note.my_call:
+    displayName: My call
+  note.my_note:
+    displayName: My note
+  note.fit:
+    displayName: Fit
+  note.why_now:
+    displayName: Why now
+  note.need:
+    displayName: Likely need
+  note.size_proof:
+    displayName: Size
+  note.missing:
+    displayName: What's missing
+  note.city:
+    displayName: City
+  note.phone:
+    displayName: Phone
+  note.email:
+    displayName: Email
+  note.website:
+    displayName: Website
+  note.next_action_date:
+    displayName: Due
+  note.next_action:
+    displayName: Next step
+  note.last_contact:
+    displayName: Last contact
+  note.stage:
+    displayName: Stage
+  note.score:
+    displayName: Score
+  note.trade:
+    displayName: Trade
+  note.last_seen:
+    displayName: Last seen
+views:
+  - type: table
+    name: Call list
+    filters:
+      and:
+        - note.stage != "Won"
+        - note.stage != "Lost"
+        - or:
+            - note.my_call == "Yes"
+            - and:
+                - note.fit == "Retainer"
+                - note.my_call != "No"
+                - note.my_call != "Small"
+    order:
+      - file.name
+      - my_call
+      - why_now
+      - need
+      - size_proof
+      - phone
+      - stage
+      - next_action
+      - next_action_date
+      - my_note
+    sort:
+      - property: note.score
+        direction: DESC
+  - type: table
+    name: Follow-ups due
+    filters:
+      and:
+        - note.next_action_date != ""
+        - note.next_action_date <= today()
+        - note.stage != "Won"
+        - note.stage != "Lost"
+    order:
+      - file.name
+      - next_action
+      - next_action_date
+      - phone
+      - stage
+      - last_contact
+      - my_note
+    sort:
+      - property: note.next_action_date
+        direction: ASC
+  - type: kanban
+    name: Pipeline
+    filters:
+      or:
+        - note.stage != "New"
+        - note.my_call == "Yes"
+        - and:
+            - note.fit == "Retainer"
+            - note.my_call != "No"
+            - note.my_call != "Small"
+    groupBy:
+      property: stage
+      direction: ASC
+    groupOrder:
+      - New
+      - Contacted
+      - Replied
+      - Fit Call booked
+      - Fit Call done
+      - Proposal
+      - Won
+      - Lost
+    order:
+      - file.name
+      - why_now
+      - next_action
+      - next_action_date
+    sort:
+      - property: score
+        direction: DESC
+  - type: table
+    name: Everything else
+    filters:
+      and:
+        - note.stage != "Won"
+        - note.stage != "Lost"
+        - note.my_call != "Yes"
+        - or:
+            - note.fit != "Retainer"
+            - note.my_call == "No"
+            - note.my_call == "Small"
+    order:
+      - file.name
+      - my_call
+      - fit
+      - missing
+      - trade
+      - city
+      - score
+      - phone
+      - my_note
+    sort:
+      - property: note.score
+        direction: DESC

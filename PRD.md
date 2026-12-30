@@ -466,6 +466,15 @@ echoed across 2+ review results does.
 
 ---
 
+### - [x] T19 — Retainer fit: one $2k list, from job openings and proof of size
+> Done 2026-12-30, on the owner's request, from 16 real lead notes. `retainer_fit()` needs a
+> reason now (open job, or corroborated slow-response complaints) AND proof of size. `ROLE_NEEDS`
+> maps job titles to the work behind them. Good sites are read again every 30 days. Faxes, image ids
+> and a second phone line no longer count as size. Strangers sharing a page title are not merged.
+> The Obsidian sync creates notes only for "Retainer" and never touches a property it does not own.
+
+---
+
 ## 5. Out of scope (explicitly)
 - Calling any LLM from the runtime script (cron runs `no_agent: true`).
 - Outbound contact/automation of outreach — this tool ranks; humans pitch.
